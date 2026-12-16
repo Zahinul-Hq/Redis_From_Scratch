@@ -2,6 +2,8 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <mutex>
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -11,6 +13,7 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <bits/stdc++.h>
 
 using namespace std;
 bool parse_nonneg_int(const string &s, size_t start, size_t end, size_t &out) {
@@ -71,6 +74,9 @@ string encode_bulk_string(const string &s) {
 }
 
 
+unordered_map<string, string> store;
+mutex store_mutex;
+
 void handle_client(int client_fd) {
     char buffer[4096];
     string inbuf;
@@ -95,6 +101,14 @@ void handle_client(int client_fd) {
                 response = "+PONG\r\n";
             } else if (name == "ECHO" && cmd.size() == 2) {
                 response = encode_bulk_string(cmd[1]);
+            } else if (name == "SET" && cmd.size() == 3) {
+                lock_guard<mutex> lock(store_mutex);
+                store[cmd[1]] = cmd[2];
+                response = "+OK\r\n";
+            } else if (name == "GET" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto it = store.find(cmd[1]);
+                response = (it != store.end()) ? encode_bulk_string(it->second) : "$-1\r\n";
             } else {
                 response = "-ERR unknown command\r\n";
             }
