@@ -4,6 +4,8 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <chrono>
+#include <optional>
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -74,7 +76,12 @@ string encode_bulk_string(const string &s) {
 }
 
 
-unordered_map<string, string> store;
+struct Entry {
+    string value;
+    optional<chrono::steady_clock::time_point> expires_at;
+};
+
+unordered_map<string, Entry> store;
 mutex store_mutex;
 
 void handle_client(int client_fd) {
@@ -101,14 +108,35 @@ void handle_client(int client_fd) {
                 response = "+PONG\r\n";
             } else if (name == "ECHO" && cmd.size() == 2) {
                 response = encode_bulk_string(cmd[1]);
-            } else if (name == "SET" && cmd.size() == 3) {
-                lock_guard<mutex> lock(store_mutex);
-                store[cmd[1]] = cmd[2];
-                response = "+OK\r\n";
+            } else if (name == "SET" && (cmd.size() == 3 || cmd.size() == 5)) {
+                optional<chrono::steady_clock::time_point> expires_at;
+                if (cmd.size() == 5) {
+                    string opt = to_upper(cmd[3]);
+                    size_t ttl = 0;
+                    if (!parse_nonneg_int(cmd[4], 0, cmd[4].size(), ttl) || ttl == 0) {
+                        response = "-ERR invalid expire time in 'set' command\r\n";
+                    } else if (opt == "PX") {
+                        expires_at = chrono::steady_clock::now() + chrono::milliseconds(ttl);
+                    } else if (opt == "EX") {
+                        expires_at = chrono::steady_clock::now() + chrono::seconds(ttl);
+                    } else {
+                        response = "-ERR syntax error\r\n";
+                    }
+                }
+                if (response.empty()) {
+                    lock_guard<mutex> lock(store_mutex);
+                    store[cmd[1]] = Entry{cmd[2], expires_at};
+                    response = "+OK\r\n";
+                }
             } else if (name == "GET" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = store.find(cmd[1]);
-                response = (it != store.end()) ? encode_bulk_string(it->second) : "$-1\r\n";
+                if (it != store.end() && it->second.expires_at &&
+                    chrono::steady_clock::now() >= *it->second.expires_at) {
+                    store.erase(it);
+                    it = store.end();
+                }
+                response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
             } else {
                 response = "-ERR unknown command\r\n";
             }
