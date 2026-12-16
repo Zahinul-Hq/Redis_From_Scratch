@@ -149,6 +149,26 @@ void handle_client(int client_fd) {
                     lst.push_back(cmd[i]);
                 }
                 response = encode_integer(static_cast<long long>(lst.size()));
+            } else if (name == "LRANGE" && cmd.size() == 4) {
+                // shortcut: non-negative indexes only; switch to signed parsing when negative indexes are needed.
+                size_t start = 0, stop = 0;
+                if (!parse_nonneg_int(cmd[2], 0, cmd[2].size(), start) ||
+                    !parse_nonneg_int(cmd[3], 0, cmd[3].size(), stop)) {
+                    response = "-ERR value is not an integer or out of range\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto it = lists.find(cmd[1]);
+                    if (it == lists.end() || start >= it->second.size() || start > stop) {
+                        response = "*0\r\n";
+                    } else {
+                        const auto &lst = it->second;
+                        size_t end = min(stop, lst.size() - 1);
+                        response = "*" + to_string(end - start + 1) + "\r\n";
+                        for (size_t i = start; i <= end; ++i) {
+                            response += encode_bulk_string(lst[i]);
+                        }
+                    }
+                }
             } else {
                 response = "-ERR unknown command\r\n";
             }
