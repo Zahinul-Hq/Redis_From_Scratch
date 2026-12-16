@@ -75,6 +75,10 @@ string encode_bulk_string(const string &s) {
     return "$" + to_string(s.size()) + "\r\n" + s + "\r\n";
 }
 
+string encode_integer(long long n) {
+    return ":" + to_string(n) + "\r\n";
+}
+
 
 struct Entry {
     string value;
@@ -82,6 +86,7 @@ struct Entry {
 };
 
 unordered_map<string, Entry> store;
+unordered_map<string, vector<string>> lists;
 mutex store_mutex;
 
 void handle_client(int client_fd) {
@@ -137,6 +142,13 @@ void handle_client(int client_fd) {
                     it = store.end();
                 }
                 response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
+            } else if (name == "RPUSH" && cmd.size() >= 3) {
+                lock_guard<mutex> lock(store_mutex);
+                auto &lst = lists[cmd[1]];
+                for (size_t i = 2; i < cmd.size(); ++i) {
+                    lst.push_back(cmd[i]);
+                }
+                response = encode_integer(static_cast<long long>(lst.size()));
             } else {
                 response = "-ERR unknown command\r\n";
             }
