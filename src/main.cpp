@@ -160,6 +160,10 @@ void handle_client(int client_fd) {
                     else lst.push_front(cmd[i]);
                 }
                 response = encode_integer(static_cast<long long>(lst.size()));
+            } else if (name == "LLEN" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto it = lists.find(cmd[1]);
+                response = encode_integer(it != lists.end() ? static_cast<long long>(it->second.size()) : 0);
             } else if (name == "LRANGE" && cmd.size() == 4) {
                 long long start = 0, stop = 0;
                 if (!parse_int(cmd[2], start) || !parse_int(cmd[3], stop)) {
