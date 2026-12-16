@@ -164,6 +164,35 @@ void handle_client(int client_fd) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = lists.find(cmd[1]);
                 response = encode_integer(it != lists.end() ? static_cast<long long>(it->second.size()) : 0);
+            } else if (name == "LPOP" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto it = lists.find(cmd[1]);
+                if (it == lists.end() || it->second.empty()) {
+                    response = "$-1\r\n";
+                } else {
+                    response = encode_bulk_string(it->second.front());
+                    it->second.pop_front();
+                    if (it->second.empty()) lists.erase(it);
+                }
+            } else if (name == "LPOP" && cmd.size() == 3) {
+                size_t count = 0;
+                if (!parse_nonneg_int(cmd[2], 0, cmd[2].size(), count)) {
+                    response = "-ERR value is out of range, must be positive\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto it = lists.find(cmd[1]);
+                    if (it == lists.end() || it->second.empty()) {
+                        response = "$-1\r\n";
+                    } else {
+                        size_t n = min(count, it->second.size());
+                        response = "*" + to_string(n) + "\r\n";
+                        for (size_t i = 0; i < n; ++i) {
+                            response += encode_bulk_string(it->second.front());
+                            it->second.pop_front();
+                        }
+                        if (it->second.empty()) lists.erase(it);
+                    }
+                }
             } else if (name == "LRANGE" && cmd.size() == 4) {
                 long long start = 0, stop = 0;
                 if (!parse_int(cmd[2], start) || !parse_int(cmd[3], stop)) {
