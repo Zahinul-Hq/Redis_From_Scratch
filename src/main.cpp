@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <mutex>
 #include <chrono>
@@ -95,7 +96,7 @@ struct Entry {
 };
 
 unordered_map<string, Entry> store;
-unordered_map<string, vector<string>> lists;
+unordered_map<string, deque<string>> lists;
 mutex store_mutex;
 
 void handle_client(int client_fd) {
@@ -151,11 +152,12 @@ void handle_client(int client_fd) {
                     it = store.end();
                 }
                 response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
-            } else if (name == "RPUSH" && cmd.size() >= 3) {
+            } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
                 auto &lst = lists[cmd[1]];
                 for (size_t i = 2; i < cmd.size(); ++i) {
-                    lst.push_back(cmd[i]);
+                    if (name == "RPUSH") lst.push_back(cmd[i]);
+                    else lst.push_front(cmd[i]);
                 }
                 response = encode_integer(static_cast<long long>(lst.size()));
             } else if (name == "LRANGE" && cmd.size() == 4) {
