@@ -1,15 +1,79 @@
 #include <iostream>
 #include <cstdlib>
 #include <string>
-#include <thread>
+#include <vector>
+#include <cctype>
+#include <charconv>
 #include <cstring>
+#include <thread>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+
+using namespace std;
+bool parse_nonneg_int(const string &s, size_t start, size_t end, size_t &out) {
+    if (start >= end) return false;
+    size_t val = 0;
+    auto [ptr, ec] = from_chars(s.data() + start, s.data() + end, val);
+    if (ec != errc{} || ptr != s.data() + end) return false;
+    out = val;
+    return true;
+}
+int parse_resp_array(string &buf, vector<string> &out) {
+    if (buf.empty()) return 0;
+    if (buf[0] != '*') return -1;
+
+    size_t crlf = buf.find("\r\n", 1);
+    if (crlf == string::npos) return 0; // header not finished yet
+
+    size_t count = 0;
+    if (!parse_nonneg_int(buf, 1, crlf, count)) return -1;
+
+    vector<string> args;
+    size_t pos = crlf + 2; // move past "*<count>\r\n"
+
+        for (size_t i = 0; i < count; ++i) {
+        if (pos >= buf.size()) return 0;
+        if (buf[pos] != '$') return -1;
+
+        size_t len_end = buf.find("\r\n", pos + 1);
+        if (len_end == string::npos) return 0;
+
+        size_t len = 0;
+        if (!parse_nonneg_int(buf, pos + 1, len_end, len)) return -1;
+
+        size_t data_start = len_end + 2;
+        // Check that all `len` bytes plus the trailing "\r\n" have arrived
+        if (buf.size() - data_start < 2 || len > buf.size() - data_start - 2) return 0;
+        if (buf[data_start + len] != '\r' || buf[data_start + len + 1] != '\n') return -1;
+
+        args.push_back(buf.substr(data_start, len));
+        pos = data_start + len + 2;
+    }
+
+    // Only remove consumed bytes once the entire command succeeded
+    buf.erase(0, pos);
+    out = move(args);
+    return 1;
+}
+
+string to_upper(string s) {
+    for (char &c : s) {
+        c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+string encode_bulk_string(const string &s) {
+    return "$" + to_string(s.size()) + "\r\n" + s + "\r\n";
+}
+
+
 void handle_client(int client_fd) {
-    char buffer[1024];
+    char buffer[4096];
+    string inbuf;
 
     while (true) {
         ssize_t bytes = recv(client_fd, buffer, sizeof(buffer), 0);
@@ -17,21 +81,45 @@ void handle_client(int client_fd) {
             break; // 0 = client disconnected, -1 = error
         }
 
-        // Echo the received bytes back to the client
-        const char *response = "+PONG\r\n";
-        send(client_fd, response, strlen(response), 0);
+        inbuf.append(buffer, static_cast<size_t>(bytes));
+
+        vector<string> cmd;
+        int status = 0;
+        while ((status = parse_resp_array(inbuf, cmd)) == 1) {
+            if (cmd.empty()) continue;
+
+            string name = to_upper(cmd[0]);
+            string response;
+
+            if (name == "PING") {
+                response = "+PONG\r\n";
+            } else if (name == "ECHO" && cmd.size() == 2) {
+                response = encode_bulk_string(cmd[1]);
+            } else {
+                response = "-ERR unknown command\r\n";
+            }
+
+            send(client_fd, response.data(), response.size(), 0);
+        }
+
+        if (status == -1) {
+            const char *err = "-ERR protocol error\r\n";
+            send(client_fd, err, strlen(err), 0);
+            break;
+        }
     }
 
-  }
+    close(client_fd);
+}
 
-int main(int argc, char **argv) {
-  // Flush after every std::cout / std::cerr
-  std::cout << std::unitbuf;
-  std::cerr << std::unitbuf;
+int main() {
+
+  cout << unitbuf;
+  cerr << unitbuf;
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
-   std::cerr << "Failed to create server socket\n";
+   cerr << "Failed to create server socket\n";
    return 1;
   }
   
@@ -39,7 +127,7 @@ int main(int argc, char **argv) {
   // ensures that we don't run into 'Address already in use' errors
   int reuse = 1;
   if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-    std::cerr << "setsockopt failed\n";
+    cerr << "setsockopt failed\n";
     return 1;
   }
   
@@ -48,35 +136,34 @@ int main(int argc, char **argv) {
   server_addr.sin_addr.s_addr = INADDR_ANY;
   server_addr.sin_port = htons(6379);
   
-  if (bind(server_fd, (struct sockaddr *) &server_addr, sizeof(server_addr)) != 0) {
-    std::cerr << "Failed to bind to port 6379\n";
+  if (::bind(server_fd, (struct sockaddr *) &server_addr, sizeof(server_addr)) != 0) {
+    cerr << "Failed to bind to port 6379\n";
     return 1;
   }
   
   int connection_backlog = 5;
   if (listen(server_fd, connection_backlog) != 0) {
-    std::cerr << "listen failed\n";
+    cerr << "listen failed\n";
     return 1;
   }
   
   struct sockaddr_in client_addr;
   int client_addr_len = sizeof(client_addr);
-  std::cout << "Waiting for a client to connect...\n";
+  cout << "Waiting for a client to connect...\n";
 
   // You can use print statements as follows for debugging, they'll be visible when running tests.
-  std::cout << "Logs from your program will appear here!\n";
+  cout << "Logs from your program will appear here!\n";
 
   // Uncomment the code below to pass the first stage
   // 
 
   
 
-  char buffer[1024];
   while (true) {
     int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
-    std::cout << "Client connected\n";
+    cout << "Client connected\n";
       if (client_fd < 0) continue;
-      std::thread(handle_client, client_fd).detach();
+      thread(handle_client, client_fd).detach();
       
   }
 
