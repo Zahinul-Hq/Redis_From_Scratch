@@ -26,6 +26,15 @@ bool parse_nonneg_int(const string &s, size_t start, size_t end, size_t &out) {
     out = val;
     return true;
 }
+
+bool parse_int(const string &s, long long &out) {
+    if (s.empty()) return false;
+    long long val = 0;
+    auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != errc{} || ptr != s.data() + s.size()) return false;
+    out = val;
+    return true;
+}
 int parse_resp_array(string &buf, vector<string> &out) {
     if (buf.empty()) return 0;
     if (buf[0] != '*') return -1;
@@ -150,22 +159,28 @@ void handle_client(int client_fd) {
                 }
                 response = encode_integer(static_cast<long long>(lst.size()));
             } else if (name == "LRANGE" && cmd.size() == 4) {
-                // shortcut: non-negative indexes only; switch to signed parsing when negative indexes are needed.
-                size_t start = 0, stop = 0;
-                if (!parse_nonneg_int(cmd[2], 0, cmd[2].size(), start) ||
-                    !parse_nonneg_int(cmd[3], 0, cmd[3].size(), stop)) {
+                long long start = 0, stop = 0;
+                if (!parse_int(cmd[2], start) || !parse_int(cmd[3], stop)) {
                     response = "-ERR value is not an integer or out of range\r\n";
                 } else {
                     lock_guard<mutex> lock(store_mutex);
                     auto it = lists.find(cmd[1]);
-                    if (it == lists.end() || start >= it->second.size() || start > stop) {
+                    if (it == lists.end() || it->second.empty()) {
                         response = "*0\r\n";
                     } else {
                         const auto &lst = it->second;
-                        size_t end = min(stop, lst.size() - 1);
-                        response = "*" + to_string(end - start + 1) + "\r\n";
-                        for (size_t i = start; i <= end; ++i) {
-                            response += encode_bulk_string(lst[i]);
+                        long long n = static_cast<long long>(lst.size());
+                        if (start < 0) start += n;
+                        if (stop < 0) stop += n;
+                        if (start < 0) start = 0;
+                        if (start > stop || start >= n) {
+                            response = "*0\r\n";
+                        } else {
+                            if (stop >= n) stop = n - 1;
+                            response = "*" + to_string(stop - start + 1) + "\r\n";
+                            for (long long i = start; i <= stop; ++i) {
+                                response += encode_bulk_string(lst[static_cast<size_t>(i)]);
+                            }
                         }
                     }
                 }
