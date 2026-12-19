@@ -60,6 +60,20 @@ bool parse_stream_id(const string &s, pair<uint64_t, uint64_t> &out) {
     out = {ms, seq};
     return true;
 }
+
+bool parse_range_id(const string &s, bool is_end, pair<uint64_t, uint64_t> &out) {
+    if (!is_end && s == "-") { out = {0, 0}; return true; }
+    if (is_end && s == "+") { out = {UINT64_MAX, UINT64_MAX}; return true; }
+    if (s.find('-') == string::npos) {
+        if (s.empty()) return false;
+        uint64_t ms = 0;
+        auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), ms);
+        if (ec != errc{} || ptr != s.data() + s.size()) return false;
+        out = {ms, is_end ? UINT64_MAX : 0ULL};
+        return true;
+    }
+    return parse_stream_id(s, out);
+}
 int parse_resp_array(string &buf, vector<string> &out) {
     if (buf.empty()) return 0;
     if (buf[0] != '*') return -1;
@@ -128,6 +142,15 @@ struct StreamEntry {
     pair<uint64_t, uint64_t> id;
     vector<pair<string, string>> fields;
 };
+
+string encode_stream_entry(const StreamEntry &e) {
+    string out = "*2\r\n" + encode_bulk_string(to_string(e.id.first) + "-" + to_string(e.id.second));
+    out += "*" + to_string(e.fields.size() * 2) + "\r\n";
+    for (const auto &[k, v] : e.fields) {
+        out += encode_bulk_string(k) + encode_bulk_string(v);
+    }
+    return out;
+}
 
 unordered_map<string, Entry> store;
 unordered_map<string, deque<string>> lists;
@@ -251,6 +274,27 @@ void handle_client(int client_fd) {
                     }
                     streams[cmd[1]].push_back(move(entry));
                     response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
+                }
+            } else if (name == "XRANGE" && cmd.size() == 4) {
+                pair<uint64_t, uint64_t> start_id, end_id;
+                if (!parse_range_id(cmd[2], false, start_id) || !parse_range_id(cmd[3], true, end_id)) {
+                    response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto sit = streams.find(cmd[1]);
+                    if (sit == streams.end() || sit->second.empty() || start_id > end_id) {
+                        response = "*0\r\n";
+                    } else {
+                        const auto &entries = sit->second;
+                        auto lo = lower_bound(entries.begin(), entries.end(), start_id,
+                            [](const StreamEntry &e, const pair<uint64_t, uint64_t> &v) { return e.id < v; });
+                        auto hi = upper_bound(lo, entries.end(), end_id,
+                            [](const pair<uint64_t, uint64_t> &v, const StreamEntry &e) { return v < e.id; });
+                        response = "*" + to_string(hi - lo) + "\r\n";
+                        for (auto it = lo; it != hi; ++it) {
+                            response += encode_stream_entry(*it);
+                        }
+                    }
                 }
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
