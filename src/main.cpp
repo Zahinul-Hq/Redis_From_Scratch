@@ -5,6 +5,9 @@
 #include <deque>
 #include <unordered_map>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include <cctype>
@@ -33,6 +36,15 @@ bool parse_int(const string &s, long long &out) {
     long long val = 0;
     auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), val);
     if (ec != errc{} || ptr != s.data() + s.size()) return false;
+    out = val;
+    return true;
+}
+
+bool parse_nonneg_double(const string &s, double &out) {
+    if (s.empty()) return false;
+    double val = 0;
+    auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != errc{} || ptr != s.data() + s.size() || val < 0) return false;
     out = val;
     return true;
 }
@@ -95,8 +107,14 @@ struct Entry {
     optional<chrono::steady_clock::time_point> expires_at;
 };
 
+struct Waiter {
+    condition_variable cv;
+    optional<string> value;
+};
+
 unordered_map<string, Entry> store;
 unordered_map<string, deque<string>> lists;
+unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 mutex store_mutex;
 
 void handle_client(int client_fd) {
@@ -159,7 +177,58 @@ void handle_client(int client_fd) {
                     if (name == "RPUSH") lst.push_back(cmd[i]);
                     else lst.push_front(cmd[i]);
                 }
-                response = encode_integer(static_cast<long long>(lst.size()));
+                long long pushed_len = static_cast<long long>(lst.size());
+
+                auto wit = waiters.find(cmd[1]);
+                if (wit != waiters.end()) {
+                    auto &q = wit->second;
+                    while (!q.empty() && !lst.empty()) {
+                        auto w = q.front();
+                        q.pop_front();
+                        w->value = move(lst.front());
+                        lst.pop_front();
+                        w->cv.notify_one();
+                    }
+                    if (q.empty()) waiters.erase(wit);
+                }
+                if (lst.empty()) lists.erase(cmd[1]);
+
+                response = encode_integer(pushed_len);
+            } else if (name == "BLPOP" && cmd.size() == 3) {
+                // shortcut: single-key BLPOP only; attach Waiter to all keys if multi-key BLPOP is needed.
+                double timeout = 0;
+                if (!parse_nonneg_double(cmd[2], timeout)) {
+                    response = "-ERR timeout is not a float or out of range\r\n";
+                } else {
+                    unique_lock<mutex> lock(store_mutex);
+                    auto it = lists.find(cmd[1]);
+                    if (it != lists.end() && !it->second.empty()) {
+                        string val = move(it->second.front());
+                        it->second.pop_front();
+                        if (it->second.empty()) lists.erase(it);
+                        response = "*2\r\n" + encode_bulk_string(cmd[1]) + encode_bulk_string(val);
+                    } else {
+                        auto w = make_shared<Waiter>();
+                        waiters[cmd[1]].push_back(w);
+                        if (timeout == 0) {
+                            w->cv.wait(lock, [&] { return w->value.has_value(); });
+                        } else {
+                            w->cv.wait_for(lock, chrono::duration<double>(timeout),
+                                           [&] { return w->value.has_value(); });
+                        }
+                        if (w->value.has_value()) {
+                            response = "*2\r\n" + encode_bulk_string(cmd[1]) + encode_bulk_string(*w->value);
+                        } else {
+                            auto wit = waiters.find(cmd[1]);
+                            if (wit != waiters.end()) {
+                                auto &q = wit->second;
+                                q.erase(remove(q.begin(), q.end(), w), q.end());
+                                if (q.empty()) waiters.erase(wit);
+                            }
+                            response = "*-1\r\n";
+                        }
+                    }
+                }
             } else if (name == "LLEN" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = lists.find(cmd[1]);
