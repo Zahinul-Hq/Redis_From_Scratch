@@ -206,26 +206,51 @@ void handle_client(int client_fd) {
                     response = "+none\r\n";
                 }
             } else if (name == "XADD" && cmd.size() >= 5 && (cmd.size() - 3) % 2 == 0) {
-                // shortcut: explicit <ms>-<seq> IDs only; add * and <ms>-* auto-generation in later stages.
+                lock_guard<mutex> lock(store_mutex);
+                auto sit = streams.find(cmd[1]);
+                bool has_last = (sit != streams.end() && !sit->second.empty());
+                pair<uint64_t, uint64_t> last_id = has_last ? sit->second.back().id : pair<uint64_t, uint64_t>{0, 0};
                 pair<uint64_t, uint64_t> id;
-                if (!parse_stream_id(cmd[2], id)) {
-                    response = "-ERR Invalid stream ID specified as stream command argument\r\n";
-                } else if (id.first == 0 && id.second == 0) {
-                    response = "-ERR The ID specified in XADD must be greater than 0-0\r\n";
-                } else {
-                    lock_guard<mutex> lock(store_mutex);
-                    auto sit = streams.find(cmd[1]);
-                    if (sit != streams.end() && !sit->second.empty() && id <= sit->second.back().id) {
-                        response = "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+
+                if (cmd[2] == "*") {
+                    uint64_t now_ms = static_cast<uint64_t>(
+                        chrono::duration_cast<chrono::milliseconds>(
+                            chrono::system_clock::now().time_since_epoch()).count());
+                    if (has_last && now_ms <= last_id.first) {
+                        id = {last_id.first, last_id.second + 1};
                     } else {
-                        StreamEntry entry;
-                        entry.id = id;
-                        for (size_t i = 3; i < cmd.size(); i += 2) {
-                            entry.fields.emplace_back(cmd[i], cmd[i + 1]);
-                        }
-                        streams[cmd[1]].push_back(move(entry));
-                        response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
+                        id = {now_ms, now_ms == 0 ? 1ULL : 0ULL};
                     }
+                } else if (cmd[2].size() >= 3 && cmd[2].ends_with("-*")) {
+                    uint64_t ms = 0;
+                    auto [ptr, ec] = from_chars(cmd[2].data(), cmd[2].data() + cmd[2].size() - 2, ms);
+                    if (ec != errc{} || ptr != cmd[2].data() + cmd[2].size() - 2) {
+                        response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                    } else if (has_last && ms < last_id.first) {
+                        response = "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+                    } else if (has_last && ms == last_id.first) {
+                        id = {ms, last_id.second + 1};
+                    } else {
+                        id = {ms, ms == 0 ? 1ULL : 0ULL};
+                    }
+                } else {
+                    if (!parse_stream_id(cmd[2], id)) {
+                        response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                    } else if (id.first == 0 && id.second == 0) {
+                        response = "-ERR The ID specified in XADD must be greater than 0-0\r\n";
+                    } else if (has_last && id <= last_id) {
+                        response = "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+                    }
+                }
+
+                if (response.empty()) {
+                    StreamEntry entry;
+                    entry.id = id;
+                    for (size_t i = 3; i < cmd.size(); i += 2) {
+                        entry.fields.emplace_back(cmd[i], cmd[i + 1]);
+                    }
+                    streams[cmd[1]].push_back(move(entry));
+                    response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
                 }
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
