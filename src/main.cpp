@@ -112,8 +112,14 @@ struct Waiter {
     optional<string> value;
 };
 
+struct StreamEntry {
+    string id;
+    vector<pair<string, string>> fields;
+};
+
 unordered_map<string, Entry> store;
 unordered_map<string, deque<string>> lists;
+unordered_map<string, vector<StreamEntry>> streams;
 unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 mutex store_mutex;
 
@@ -182,9 +188,21 @@ void handle_client(int client_fd) {
                     response = "+string\r\n";
                 } else if (auto lit = lists.find(cmd[1]); lit != lists.end() && !lit->second.empty()) {
                     response = "+list\r\n";
+                } else if (streams.find(cmd[1]) != streams.end()) {
+                    response = "+stream\r\n";
                 } else {
                     response = "+none\r\n";
                 }
+            } else if (name == "XADD" && cmd.size() >= 5 && (cmd.size() - 3) % 2 == 0) {
+                // shortcut: explicit IDs only, no ordering validation yet; expand in next stage.
+                StreamEntry entry;
+                entry.id = cmd[2];
+                for (size_t i = 3; i < cmd.size(); i += 2) {
+                    entry.fields.emplace_back(cmd[i], cmd[i + 1]);
+                }
+                lock_guard<mutex> lock(store_mutex);
+                streams[cmd[1]].push_back(move(entry));
+                response = encode_bulk_string(cmd[2]);
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
                 auto &lst = lists[cmd[1]];
