@@ -12,6 +12,7 @@
 #include <optional>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <thread>
 #include <unistd.h>
@@ -46,6 +47,17 @@ bool parse_nonneg_double(const string &s, double &out) {
     auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), val);
     if (ec != errc{} || ptr != s.data() + s.size() || val < 0) return false;
     out = val;
+    return true;
+}
+
+bool parse_stream_id(const string &s, pair<uint64_t, uint64_t> &out) {
+    size_t dash = s.find('-');
+    if (dash == string::npos || dash == 0 || dash + 1 >= s.size()) return false;
+    uint64_t ms = 0, seq = 0;
+    auto [p1, e1] = from_chars(s.data(), s.data() + dash, ms);
+    auto [p2, e2] = from_chars(s.data() + dash + 1, s.data() + s.size(), seq);
+    if (e1 != errc{} || p1 != s.data() + dash || e2 != errc{} || p2 != s.data() + s.size()) return false;
+    out = {ms, seq};
     return true;
 }
 int parse_resp_array(string &buf, vector<string> &out) {
@@ -113,7 +125,7 @@ struct Waiter {
 };
 
 struct StreamEntry {
-    string id;
+    pair<uint64_t, uint64_t> id;
     vector<pair<string, string>> fields;
 };
 
@@ -194,15 +206,27 @@ void handle_client(int client_fd) {
                     response = "+none\r\n";
                 }
             } else if (name == "XADD" && cmd.size() >= 5 && (cmd.size() - 3) % 2 == 0) {
-                // shortcut: explicit IDs only, no ordering validation yet; expand in next stage.
-                StreamEntry entry;
-                entry.id = cmd[2];
-                for (size_t i = 3; i < cmd.size(); i += 2) {
-                    entry.fields.emplace_back(cmd[i], cmd[i + 1]);
+                // shortcut: explicit <ms>-<seq> IDs only; add * and <ms>-* auto-generation in later stages.
+                pair<uint64_t, uint64_t> id;
+                if (!parse_stream_id(cmd[2], id)) {
+                    response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                } else if (id.first == 0 && id.second == 0) {
+                    response = "-ERR The ID specified in XADD must be greater than 0-0\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto sit = streams.find(cmd[1]);
+                    if (sit != streams.end() && !sit->second.empty() && id <= sit->second.back().id) {
+                        response = "-ERR The ID specified in XADD is equal or smaller than the target stream top item\r\n";
+                    } else {
+                        StreamEntry entry;
+                        entry.id = id;
+                        for (size_t i = 3; i < cmd.size(); i += 2) {
+                            entry.fields.emplace_back(cmd[i], cmd[i + 1]);
+                        }
+                        streams[cmd[1]].push_back(move(entry));
+                        response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
+                    }
                 }
-                lock_guard<mutex> lock(store_mutex);
-                streams[cmd[1]].push_back(move(entry));
-                response = encode_bulk_string(cmd[2]);
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
                 auto &lst = lists[cmd[1]];
