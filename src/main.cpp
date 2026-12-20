@@ -212,6 +212,27 @@ void handle_client(int client_fd) {
                     it = store.end();
                 }
                 response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
+            } else if (name == "INCR" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto it = store.find(cmd[1]);
+                if (it != store.end() && it->second.expires_at &&
+                    chrono::steady_clock::now() >= *it->second.expires_at) {
+                    store.erase(it);
+                    it = store.end();
+                }
+                if (it == store.end()) {
+                    store[cmd[1]] = Entry{"1", nullopt};
+                    response = encode_integer(1);
+                } else {
+                    long long val = 0;
+                    if (!parse_int(it->second.value, val) || val == LLONG_MAX) {
+                        response = "-ERR value is not an integer or out of range\r\n";
+                    } else {
+                        ++val;
+                        it->second.value = to_string(val);
+                        response = encode_integer(val);
+                    }
+                }
             } else if (name == "TYPE" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = store.find(cmd[1]);
