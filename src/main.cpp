@@ -157,6 +157,7 @@ unordered_map<string, deque<string>> lists;
 unordered_map<string, vector<StreamEntry>> streams;
 unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 mutex store_mutex;
+condition_variable stream_cv;
 
 void handle_client(int client_fd) {
     char buffer[4096];
@@ -273,6 +274,7 @@ void handle_client(int client_fd) {
                         entry.fields.emplace_back(cmd[i], cmd[i + 1]);
                     }
                     streams[cmd[1]].push_back(move(entry));
+                    stream_cv.notify_all();
                     response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
                 }
             } else if (name == "XRANGE" && cmd.size() == 4) {
@@ -296,41 +298,84 @@ void handle_client(int client_fd) {
                         }
                     }
                 }
-            } else if (name == "XREAD" && cmd.size() >= 4 && to_upper(cmd[1]) == "STREAMS" && (cmd.size() - 2) % 2 == 0) {
-                // shortcut: non-blocking XREAD STREAMS only; add BLOCK option in later stages.
-                size_t k = (cmd.size() - 2) / 2;
-                vector<pair<uint64_t, uint64_t>> ids(k);
-                bool ok = true;
-                for (size_t i = 0; i < k; ++i) {
-                    if (!parse_stream_id(cmd[2 + k + i], ids[i])) {
-                        ok = false;
-                        break;
+            } else if (name == "XREAD" && cmd.size() >= 4) {
+                size_t idx = 1;
+                optional<long long> block_ms;
+                if (to_upper(cmd[idx]) == "BLOCK") {
+                    long long ms = 0;
+                    if (idx + 1 >= cmd.size() || !parse_int(cmd[idx + 1], ms) || ms < 0) {
+                        response = "-ERR timeout is not an integer or out of range\r\n";
+                    } else {
+                        block_ms = ms;
+                        idx += 2;
                     }
                 }
-                if (!ok) {
-                    response = "-ERR Invalid stream ID specified as stream command argument\r\n";
-                } else {
-                    lock_guard<mutex> lock(store_mutex);
-                    vector<string> results;
-                    for (size_t i = 0; i < k; ++i) {
-                        auto sit = streams.find(cmd[2 + i]);
-                        if (sit == streams.end() || sit->second.empty()) continue;
-                        const auto &entries = sit->second;
-                        auto lo = upper_bound(entries.begin(), entries.end(), ids[i],
-                            [](const pair<uint64_t, uint64_t> &v, const StreamEntry &e) { return v < e.id; });
-                        if (lo == entries.end()) continue;
-                        string block = "*2\r\n" + encode_bulk_string(cmd[2 + i]) +
-                                       "*" + to_string(entries.end() - lo) + "\r\n";
-                        for (auto it = lo; it != entries.end(); ++it) {
-                            block += encode_stream_entry(*it);
-                        }
-                        results.push_back(move(block));
-                    }
-                    if (results.empty()) {
-                        response = "*-1\r\n";
+                if (response.empty()) {
+                    if (idx >= cmd.size() || to_upper(cmd[idx]) != "STREAMS" ||
+                        cmd.size() - idx - 1 < 2 || (cmd.size() - idx - 1) % 2 != 0) {
+                        response = "-ERR syntax error\r\n";
                     } else {
-                        response = "*" + to_string(results.size()) + "\r\n";
-                        for (const auto &b : results) response += b;
+                        size_t keys_start = idx + 1;
+                        size_t k = (cmd.size() - keys_start) / 2;
+                        unique_lock<mutex> lock(store_mutex);
+                        vector<pair<uint64_t, uint64_t>> ids(k);
+                        bool ok = true;
+                        for (size_t i = 0; i < k; ++i) {
+                            const string &id_str = cmd[keys_start + k + i];
+                            if (id_str == "$") {
+                                auto sit = streams.find(cmd[keys_start + i]);
+                                ids[i] = (sit != streams.end() && !sit->second.empty())
+                                             ? sit->second.back().id
+                                             : pair<uint64_t, uint64_t>{0, 0};
+                            } else if (!parse_stream_id(id_str, ids[i])) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) {
+                            response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                        } else {
+                            auto collect = [&]() -> string {
+                                vector<string> results;
+                                for (size_t i = 0; i < k; ++i) {
+                                    auto sit = streams.find(cmd[keys_start + i]);
+                                    if (sit == streams.end() || sit->second.empty()) continue;
+                                    const auto &entries = sit->second;
+                                    auto lo = upper_bound(entries.begin(), entries.end(), ids[i],
+                                        [](const pair<uint64_t, uint64_t> &v, const StreamEntry &e) { return v < e.id; });
+                                    if (lo == entries.end()) continue;
+                                    string block = "*2\r\n" + encode_bulk_string(cmd[keys_start + i]) +
+                                                   "*" + to_string(entries.end() - lo) + "\r\n";
+                                    for (auto it = lo; it != entries.end(); ++it) {
+                                        block += encode_stream_entry(*it);
+                                    }
+                                    results.push_back(move(block));
+                                }
+                                if (results.empty()) return "";
+                                string out = "*" + to_string(results.size()) + "\r\n";
+                                for (const auto &b : results) out += b;
+                                return out;
+                            };
+
+                            response = collect();
+                            if (response.empty() && block_ms.has_value()) {
+                                // shortcut: single global stream_cv wakes all blocked readers on any XADD; split per-key if contention grows.
+                                if (*block_ms == 0) {
+                                    stream_cv.wait(lock, [&] {
+                                        response = collect();
+                                        return !response.empty();
+                                    });
+                                } else {
+                                    stream_cv.wait_for(lock, chrono::milliseconds(*block_ms), [&] {
+                                        response = collect();
+                                        return !response.empty();
+                                    });
+                                }
+                            }
+                            if (response.empty()) {
+                                response = "*-1\r\n";
+                            }
+                        }
                     }
                 }
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
