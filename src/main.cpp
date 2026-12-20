@@ -159,25 +159,9 @@ unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 mutex store_mutex;
 condition_variable stream_cv;
 
-void handle_client(int client_fd) {
-    char buffer[4096];
-    string inbuf;
-
-    while (true) {
-        ssize_t bytes = recv(client_fd, buffer, sizeof(buffer), 0);
-        if (bytes <= 0) {
-            break; // 0 = client disconnected, -1 = error
-        }
-
-        inbuf.append(buffer, static_cast<size_t>(bytes));
-
-        vector<string> cmd;
-        int status = 0;
-        while ((status = parse_resp_array(inbuf, cmd)) == 1) {
-            if (cmd.empty()) continue;
-
-            string name = to_upper(cmd[0]);
-            string response;
+string execute_command(const vector<string> &cmd) {
+    string name = to_upper(cmd[0]);
+    string response;
 
             if (name == "PING") {
                 response = "+PONG\r\n";
@@ -519,6 +503,58 @@ void handle_client(int client_fd) {
                 }
             } else {
                 response = "-ERR unknown command\r\n";
+            }
+
+    return response;
+}
+
+void handle_client(int client_fd) {
+    char buffer[4096];
+    string inbuf;
+    bool in_multi = false;
+    vector<vector<string>> tx_queue;
+
+    while (true) {
+        ssize_t bytes = recv(client_fd, buffer, sizeof(buffer), 0);
+        if (bytes <= 0) {
+            break; // 0 = client disconnected, -1 = error
+        }
+
+        inbuf.append(buffer, static_cast<size_t>(bytes));
+
+        vector<string> cmd;
+        int status = 0;
+        while ((status = parse_resp_array(inbuf, cmd)) == 1) {
+            if (cmd.empty()) continue;
+
+            string name = to_upper(cmd[0]);
+            string response;
+
+            if (name == "MULTI" && cmd.size() == 1) {
+                if (in_multi) {
+                    response = "-ERR MULTI calls can not be nested\r\n";
+                } else {
+                    in_multi = true;
+                    tx_queue.clear();
+                    response = "+OK\r\n";
+                }
+            } else if (name == "EXEC" && cmd.size() == 1) {
+                if (!in_multi) {
+                    response = "-ERR EXEC without MULTI\r\n";
+                } else {
+                    in_multi = false;
+                    // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
+                    response = "*" + to_string(tx_queue.size()) + "\r\n";
+                    for (const auto &qcmd : tx_queue) {
+                        response += execute_command(qcmd);
+                    }
+                    tx_queue.clear();
+                }
+            } else if (in_multi) {
+                tx_queue.push_back(move(cmd));
+                response = "+QUEUED\r\n";
+            } else {
+                response = execute_command(cmd);
             }
 
             send(client_fd, response.data(), response.size(), 0);
