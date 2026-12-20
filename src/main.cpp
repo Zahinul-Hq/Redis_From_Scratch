@@ -296,6 +296,43 @@ void handle_client(int client_fd) {
                         }
                     }
                 }
+            } else if (name == "XREAD" && cmd.size() >= 4 && to_upper(cmd[1]) == "STREAMS" && (cmd.size() - 2) % 2 == 0) {
+                // shortcut: non-blocking XREAD STREAMS only; add BLOCK option in later stages.
+                size_t k = (cmd.size() - 2) / 2;
+                vector<pair<uint64_t, uint64_t>> ids(k);
+                bool ok = true;
+                for (size_t i = 0; i < k; ++i) {
+                    if (!parse_stream_id(cmd[2 + k + i], ids[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    response = "-ERR Invalid stream ID specified as stream command argument\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    vector<string> results;
+                    for (size_t i = 0; i < k; ++i) {
+                        auto sit = streams.find(cmd[2 + i]);
+                        if (sit == streams.end() || sit->second.empty()) continue;
+                        const auto &entries = sit->second;
+                        auto lo = upper_bound(entries.begin(), entries.end(), ids[i],
+                            [](const pair<uint64_t, uint64_t> &v, const StreamEntry &e) { return v < e.id; });
+                        if (lo == entries.end()) continue;
+                        string block = "*2\r\n" + encode_bulk_string(cmd[2 + i]) +
+                                       "*" + to_string(entries.end() - lo) + "\r\n";
+                        for (auto it = lo; it != entries.end(); ++it) {
+                            block += encode_stream_entry(*it);
+                        }
+                        results.push_back(move(block));
+                    }
+                    if (results.empty()) {
+                        response = "*-1\r\n";
+                    } else {
+                        response = "*" + to_string(results.size()) + "\r\n";
+                        for (const auto &b : results) response += b;
+                    }
+                }
             } else if ((name == "RPUSH" || name == "LPUSH") && cmd.size() >= 3) {
                 lock_guard<mutex> lock(store_mutex);
                 auto &lst = lists[cmd[1]];
