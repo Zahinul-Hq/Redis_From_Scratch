@@ -550,6 +550,14 @@ void handle_client(int client_fd) {
                     }
                     tx_queue.clear();
                 }
+            } else if (name == "DISCARD" && cmd.size() == 1) {
+                if (!in_multi) {
+                    response = "-ERR DISCARD without MULTI\r\n";
+                } else {
+                    in_multi = false;
+                    tx_queue.clear();
+                    response = "+OK\r\n";
+                }
             } else if (in_multi) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
