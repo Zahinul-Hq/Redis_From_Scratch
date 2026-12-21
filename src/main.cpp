@@ -182,6 +182,8 @@ string execute_command(const vector<string> &cmd) {
 
             if (name == "PING") {
                 response = "+PONG\r\n";
+            } else if (name == "UNWATCH" && cmd.size() == 1) {
+                response = "+OK\r\n";
             } else if (name == "ECHO" && cmd.size() == 2) {
                 response = encode_bulk_string(cmd[1]);
             } else if (name == "SET" && (cmd.size() == 3 || cmd.size() == 5)) {
@@ -598,6 +600,9 @@ void handle_client(int client_fd) {
                     }
                     response = "+OK\r\n";
                 }
+            } else if (name == "UNWATCH" && cmd.size() == 1 && !in_multi) {
+                watched.clear();
+                response = "+OK\r\n";
             } else if (in_multi) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
