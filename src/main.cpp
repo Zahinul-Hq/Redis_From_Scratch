@@ -623,10 +623,25 @@ void handle_client(int client_fd) {
     close(client_fd);
 }
 
-int main() {
+int main(int argc, char **argv) {
 
   cout << unitbuf;
   cerr << unitbuf;
+  size_t port = 6379;
+    for (int i = 1; i < argc; ++i) {
+        string arg = argv[i];
+        if (arg == "--port") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --port\n";
+                return 1;
+            }
+            string val = argv[++i];
+            if (!parse_nonneg_int(val, 0, val.size(), port) || port < 1 || port > 65535) {
+                cerr << "Invalid port: " << val << "\n";
+                return 1;
+            }
+        }
+    }
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
@@ -645,10 +660,10 @@ int main() {
   struct sockaddr_in server_addr;
   server_addr.sin_family = AF_INET;
   server_addr.sin_addr.s_addr = INADDR_ANY;
-  server_addr.sin_port = htons(6379);
+  server_addr.sin_port = htons(port);
   
   if (::bind(server_fd, (struct sockaddr *) &server_addr, sizeof(server_addr)) != 0) {
-    cerr << "Failed to bind to port 6379\n";
+    cerr << "Failed to bind to port " << port << "\n";
     return 1;
   }
   
