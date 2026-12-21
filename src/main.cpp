@@ -558,6 +558,9 @@ void handle_client(int client_fd) {
                     tx_queue.clear();
                     response = "+OK\r\n";
                 }
+            } else if (name == "WATCH" && cmd.size() >= 2) {
+                // shortcut: stub WATCH returning +OK; track watched keys and abort EXEC in later stages.
+                response = "+OK\r\n";
             } else if (in_multi) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
