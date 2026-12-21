@@ -156,8 +156,25 @@ unordered_map<string, Entry> store;
 unordered_map<string, deque<string>> lists;
 unordered_map<string, vector<StreamEntry>> streams;
 unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
+unordered_map<string, uint64_t> key_versions;
 mutex store_mutex;
 condition_variable stream_cv;
+
+uint64_t key_version(const string &key) {
+    auto it = key_versions.find(key);
+    return it != key_versions.end() ? it->second : 0;
+}
+
+unordered_map<string, Entry>::iterator find_live(const string &key) {
+    auto it = store.find(key);
+    if (it != store.end() && it->second.expires_at &&
+        chrono::steady_clock::now() >= *it->second.expires_at) {
+        store.erase(it);
+        ++key_versions[key];
+        return store.end();
+    }
+    return it;
+}
 
 string execute_command(const vector<string> &cmd) {
     string name = to_upper(cmd[0]);
@@ -185,27 +202,19 @@ string execute_command(const vector<string> &cmd) {
                 if (response.empty()) {
                     lock_guard<mutex> lock(store_mutex);
                     store[cmd[1]] = Entry{cmd[2], expires_at};
+                    ++key_versions[cmd[1]];
                     response = "+OK\r\n";
                 }
             } else if (name == "GET" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
-                auto it = store.find(cmd[1]);
-                if (it != store.end() && it->second.expires_at &&
-                    chrono::steady_clock::now() >= *it->second.expires_at) {
-                    store.erase(it);
-                    it = store.end();
-                }
+                auto it = find_live(cmd[1]);
                 response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
             } else if (name == "INCR" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
-                auto it = store.find(cmd[1]);
-                if (it != store.end() && it->second.expires_at &&
-                    chrono::steady_clock::now() >= *it->second.expires_at) {
-                    store.erase(it);
-                    it = store.end();
-                }
+                auto it = find_live(cmd[1]);
                 if (it == store.end()) {
                     store[cmd[1]] = Entry{"1", nullopt};
+                    ++key_versions[cmd[1]];
                     response = encode_integer(1);
                 } else {
                     long long val = 0;
@@ -214,17 +223,13 @@ string execute_command(const vector<string> &cmd) {
                     } else {
                         ++val;
                         it->second.value = to_string(val);
+                        ++key_versions[cmd[1]];
                         response = encode_integer(val);
                     }
                 }
             } else if (name == "TYPE" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
-                auto it = store.find(cmd[1]);
-                if (it != store.end() && it->second.expires_at &&
-                    chrono::steady_clock::now() >= *it->second.expires_at) {
-                    store.erase(it);
-                    it = store.end();
-                }
+                auto it = find_live(cmd[1]);
                 if (it != store.end()) {
                     response = "+string\r\n";
                 } else if (auto lit = lists.find(cmd[1]); lit != lists.end() && !lit->second.empty()) {
@@ -279,6 +284,7 @@ string execute_command(const vector<string> &cmd) {
                         entry.fields.emplace_back(cmd[i], cmd[i + 1]);
                     }
                     streams[cmd[1]].push_back(move(entry));
+                    ++key_versions[cmd[1]];
                     stream_cv.notify_all();
                     response = encode_bulk_string(to_string(id.first) + "-" + to_string(id.second));
                 }
@@ -405,6 +411,7 @@ string execute_command(const vector<string> &cmd) {
                     if (q.empty()) waiters.erase(wit);
                 }
                 if (lst.empty()) lists.erase(cmd[1]);
+                ++key_versions[cmd[1]];
 
                 response = encode_integer(pushed_len);
             } else if (name == "BLPOP" && cmd.size() == 3) {
@@ -419,6 +426,7 @@ string execute_command(const vector<string> &cmd) {
                         string val = move(it->second.front());
                         it->second.pop_front();
                         if (it->second.empty()) lists.erase(it);
+                        ++key_versions[cmd[1]];
                         response = "*2\r\n" + encode_bulk_string(cmd[1]) + encode_bulk_string(val);
                     } else {
                         auto w = make_shared<Waiter>();
@@ -455,6 +463,7 @@ string execute_command(const vector<string> &cmd) {
                     response = encode_bulk_string(it->second.front());
                     it->second.pop_front();
                     if (it->second.empty()) lists.erase(it);
+                    ++key_versions[cmd[1]];
                 }
             } else if (name == "LPOP" && cmd.size() == 3) {
                 size_t count = 0;
@@ -473,6 +482,7 @@ string execute_command(const vector<string> &cmd) {
                             it->second.pop_front();
                         }
                         if (it->second.empty()) lists.erase(it);
+                        if (n > 0) ++key_versions[cmd[1]];
                     }
                 }
             } else if (name == "LRANGE" && cmd.size() == 4) {
@@ -513,6 +523,7 @@ void handle_client(int client_fd) {
     string inbuf;
     bool in_multi = false;
     vector<vector<string>> tx_queue;
+    unordered_map<string, uint64_t> watched;
 
     while (true) {
         ssize_t bytes = recv(client_fd, buffer, sizeof(buffer), 0);
@@ -543,12 +554,29 @@ void handle_client(int client_fd) {
                     response = "-ERR EXEC without MULTI\r\n";
                 } else {
                     in_multi = false;
-                    // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
-                    response = "*" + to_string(tx_queue.size()) + "\r\n";
-                    for (const auto &qcmd : tx_queue) {
-                        response += execute_command(qcmd);
+                    bool dirty = false;
+                    if (!watched.empty()) {
+                        lock_guard<mutex> lock(store_mutex);
+                        for (const auto &[k, ver] : watched) {
+                            find_live(k);
+                            if (key_version(k) != ver) {
+                                dirty = true;
+                                break;
+                            }
+                        }
                     }
-                    tx_queue.clear();
+                    watched.clear();
+                    if (dirty) {
+                        tx_queue.clear();
+                        response = "*-1\r\n";
+                    } else {
+                        // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
+                        response = "*" + to_string(tx_queue.size()) + "\r\n";
+                        for (const auto &qcmd : tx_queue) {
+                            response += execute_command(qcmd);
+                        }
+                        tx_queue.clear();
+                    }
                 }
             } else if (name == "DISCARD" && cmd.size() == 1) {
                 if (!in_multi) {
@@ -556,11 +584,20 @@ void handle_client(int client_fd) {
                 } else {
                     in_multi = false;
                     tx_queue.clear();
+                    watched.clear();
                     response = "+OK\r\n";
                 }
             } else if (name == "WATCH" && cmd.size() >= 2) {
-                // shortcut: stub WATCH returning +OK; track watched keys and abort EXEC in later stages.
-                response = "+OK\r\n";
+                if (in_multi) {
+                    response = "-ERR WATCH inside MULTI is not allowed\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    for (size_t i = 1; i < cmd.size(); ++i) {
+                        find_live(cmd[i]);
+                        watched.try_emplace(cmd[i], key_version(cmd[i]));
+                    }
+                    response = "+OK\r\n";
+                }
             } else if (in_multi) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
