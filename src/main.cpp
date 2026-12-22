@@ -127,6 +127,18 @@ string encode_integer(long long n) {
     return ":" + to_string(n) + "\r\n";
 }
 
+enum class ServerRole {
+    Master,
+    Replica
+};
+
+string server_role_name(ServerRole role) {
+    switch (role) {
+        case ServerRole::Master: return "master";
+        case ServerRole::Replica: return "slave";
+    }
+    throw logic_error("Invalid server role");
+}
 
 struct Entry {
     string value;
@@ -176,7 +188,7 @@ unordered_map<string, Entry>::iterator find_live(const string &key) {
     return it;
 }
 
-string execute_command(const vector<string> &cmd) {
+string execute_command(const vector<string> &cmd, ServerRole role) {
     string name = to_upper(cmd[0]);
     string response;
 
@@ -184,7 +196,7 @@ string execute_command(const vector<string> &cmd) {
                 response = "+PONG\r\n";
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
-                    response = encode_bulk_string("# Replication\r\nrole:master\r\n");
+                    response = encode_bulk_string("# Replication\r\nrole:" + server_role_name(role) + "\r\n");
                 } else {
                     response = encode_bulk_string("");
                 }
@@ -526,7 +538,7 @@ string execute_command(const vector<string> &cmd) {
     return response;
 }
 
-void handle_client(int client_fd) {
+void handle_client(int client_fd, ServerRole role) {
     char buffer[4096];
     string inbuf;
     bool in_multi = false;
@@ -581,7 +593,7 @@ void handle_client(int client_fd) {
                         // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
                         response = "*" + to_string(tx_queue.size()) + "\r\n";
                         for (const auto &qcmd : tx_queue) {
-                            response += execute_command(qcmd);
+                            response += execute_command(qcmd, role);
                         }
                         tx_queue.clear();
                     }
@@ -613,7 +625,7 @@ void handle_client(int client_fd) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
             } else {
-                response = execute_command(cmd);
+                response = execute_command(cmd, role);
             }
 
             send(client_fd, response.data(), response.size(), 0);
@@ -688,14 +700,14 @@ int main(int argc, char **argv) {
 
   // Uncomment the code below to pass the first stage
   // 
-
   
+  const ServerRole server_role = ServerRole::Master;
 
   while (true) {
     int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
     cout << "Client connected\n";
       if (client_fd < 0) continue;
-      thread(handle_client, client_fd).detach();
+      thread(handle_client, client_fd, server_role).detach();
       
   }
 
