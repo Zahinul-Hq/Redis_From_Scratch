@@ -182,6 +182,12 @@ string execute_command(const vector<string> &cmd) {
 
             if (name == "PING") {
                 response = "+PONG\r\n";
+            } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
+                if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
+                    response = encode_bulk_string("# Replication\r\nrole:master\r\n");
+                } else {
+                    response = encode_bulk_string("");
+                }
             } else if (name == "UNWATCH" && cmd.size() == 1) {
                 response = "+OK\r\n";
             } else if (name == "ECHO" && cmd.size() == 2) {
