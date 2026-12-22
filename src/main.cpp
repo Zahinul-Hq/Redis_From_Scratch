@@ -132,6 +132,9 @@ enum class ServerRole {
     Replica
 };
 
+constexpr char master_replid[] = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
+constexpr uint64_t master_repl_offset = 0;
+
 string server_role_name(ServerRole role) {
     switch (role) {
         case ServerRole::Master: return "master";
@@ -196,7 +199,10 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                 response = "+PONG\r\n";
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
-                    response = encode_bulk_string("# Replication\r\nrole:" + server_role_name(role) + "\r\n");
+                    response = encode_bulk_string(
+                        "# Replication\r\nrole:" + server_role_name(role) +
+                        "\r\nmaster_replid:" + master_replid +
+                        "\r\nmaster_repl_offset:" + to_string(master_repl_offset) + "\r\n");
                 } else {
                     response = encode_bulk_string("");
                 }
@@ -646,6 +652,7 @@ int main(int argc, char **argv) {
   cout << unitbuf;
   cerr << unitbuf;
   size_t port = 6379;
+  ServerRole server_role = ServerRole::Master;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--port") {
@@ -658,6 +665,13 @@ int main(int argc, char **argv) {
                 cerr << "Invalid port: " << val << "\n";
                 return 1;
             }
+        } else if (arg == "--replicaof") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --replicaof\n";
+                return 1;
+            }
+            ++i;
+            server_role = ServerRole::Replica;
         }
     }
   
@@ -701,8 +715,6 @@ int main(int argc, char **argv) {
   // Uncomment the code below to pass the first stage
   // 
   
-  const ServerRole server_role = ServerRole::Master;
-
   while (true) {
     int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
     cout << "Client connected\n";
