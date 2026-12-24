@@ -21,6 +21,8 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <bits/stdc++.h>
+#include <cerrno>
+#include <sstream>
 
 using namespace std;
 bool parse_nonneg_int(const string &s, size_t start, size_t end, size_t &out) {
@@ -131,6 +133,10 @@ enum class ServerRole {
     Master,
     Replica
 };
+struct MasterEndpoint {
+    string host;
+    string port;
+};
 
 constexpr char master_replid[] = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 constexpr uint64_t master_repl_offset = 0;
@@ -197,6 +203,11 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
 
             if (name == "PING") {
                 response = "+PONG\r\n";
+            } else if (name == "REPLCONF") {
+                response = "+OK\r\n";
+            } else if (name == "PSYNC" && cmd.size() == 3) {
+                response = "+FULLRESYNC " + string(master_replid) + " " +
+                           to_string(master_repl_offset) + "\r\n";
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
                     response = encode_bulk_string(
@@ -646,6 +657,106 @@ void handle_client(int client_fd, ServerRole role) {
 
     close(client_fd);
 }
+int connect_to_master(const MasterEndpoint &master) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    addrinfo *addresses = nullptr;
+    int result = getaddrinfo(master.host.c_str(), master.port.c_str(), &hints, &addresses);
+    if (result != 0) {
+        cerr << "Failed to resolve master: " << gai_strerror(result) << "\n";
+        return -1;
+    }
+
+    int master_fd = -1;
+    int last_error = 0;
+
+    for (addrinfo *address = addresses; address != nullptr; address = address->ai_next) {
+        int candidate = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (candidate < 0) {
+            last_error = errno;
+            continue;
+        }
+
+        if (connect(candidate, address->ai_addr, address->ai_addrlen) == 0) {
+            master_fd = candidate;
+            break;
+        }
+
+        last_error = errno;
+        close(candidate);
+    }
+
+    freeaddrinfo(addresses);
+
+    if (master_fd < 0) {
+        cerr << "Failed to connect to master: " << strerror(last_error) << "\n";
+    }
+
+    return master_fd;
+}
+bool send_all(int fd, const string &data) {
+    size_t sent = 0;
+
+    while (sent < data.size()) {
+        ssize_t result = send(
+            fd,
+            data.data() + sent,
+            data.size() - sent,
+            MSG_NOSIGNAL
+        );
+
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) return false;
+
+        sent += static_cast<size_t>(result);
+    }
+
+    return true;
+}
+
+bool read_resp_line(int fd, string &line) {
+    line.clear();
+
+    while (true) {
+        char byte;
+        ssize_t result = recv(fd, &byte, 1, 0);
+
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0) return false;
+
+        line.push_back(byte);
+        if (byte == '\n') {
+            return line.size() >= 2 && line[line.size() - 2] == '\r';
+        }
+    }
+}
+
+bool send_and_expect_reply(
+    int fd,
+    const string &command,
+    const string &expected_reply,
+    const string &command_name
+) {
+    if (!send_all(fd, command)) {
+        cerr << "Failed to send " << command_name << " to master\n";
+        return false;
+    }
+
+    string response;
+    if (!read_resp_line(fd, response)) {
+        cerr << "Failed to read response to " << command_name << " from master\n";
+        return false;
+    }
+
+    if (response != expected_reply) {
+        cerr << "Unexpected response to " << command_name << " from master\n";
+        return false;
+    }
+
+    return true;
+}
 
 int main(int argc, char **argv) {
 
@@ -653,6 +764,7 @@ int main(int argc, char **argv) {
   cerr << unitbuf;
   size_t port = 6379;
   ServerRole server_role = ServerRole::Master;
+  optional<MasterEndpoint> master_endpoint;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--port") {
@@ -666,13 +778,28 @@ int main(int argc, char **argv) {
                 return 1;
             }
         } else if (arg == "--replicaof") {
-            if (i + 1 >= argc) {
-                cerr << "Missing value for --replicaof\n";
+        if (i + 1 >= argc) {
+            cerr << "Missing value for --replicaof\n";
+            return 1;
+        }
+
+        istringstream endpoint(argv[++i]);
+        string host, master_port, extra;
+            if (!(endpoint >> host >> master_port) || (endpoint >> extra)) {
+                cerr << "Invalid value for --replicaof\n";
                 return 1;
             }
-            ++i;
+
+            size_t parsed_port = 0;
+            if (!parse_nonneg_int(master_port, 0, master_port.size(), parsed_port) ||
+                parsed_port < 1 || parsed_port > 65535) {
+                cerr << "Invalid master port: " << master_port << "\n";
+                return 1;
+            }
+
+            master_endpoint = MasterEndpoint{host, master_port};
             server_role = ServerRole::Replica;
-        }
+        } 
     }
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -712,8 +839,52 @@ int main(int argc, char **argv) {
   // You can use print statements as follows for debugging, they'll be visible when running tests.
   cout << "Logs from your program will appear here!\n";
 
-  // Uncomment the code below to pass the first stage
-  // 
+
+  int master_fd = -1;
+
+    if (master_endpoint) {
+        master_fd = connect_to_master(*master_endpoint);
+        if (master_fd < 0) {
+            close(server_fd);
+            return 1;
+        }
+
+        const string ping = "*1\r\n$4\r\nPING\r\n";
+        if (!send_and_expect_reply(master_fd, ping, "+PONG\r\n", "PING")) {
+            close(master_fd);
+            close(server_fd);
+            return 1;
+        }
+
+        const string listening_port =
+            "*3\r\n" + encode_bulk_string("REPLCONF") +
+            encode_bulk_string("listening-port") + encode_bulk_string(to_string(port));
+        if (!send_and_expect_reply(
+                master_fd, listening_port, "+OK\r\n", "REPLCONF listening-port")) {
+            close(master_fd);
+            close(server_fd);
+            return 1;
+        }
+
+        const string capa =
+            "*3\r\n" + encode_bulk_string("REPLCONF") +
+            encode_bulk_string("capa") + encode_bulk_string("psync2");
+        if (!send_and_expect_reply(master_fd, capa, "+OK\r\n", "REPLCONF capa")) {
+            close(master_fd);
+            close(server_fd);
+            return 1;
+        }
+
+        const string psync =
+            "*3\r\n" + encode_bulk_string("PSYNC") +
+            encode_bulk_string("?") + encode_bulk_string("-1");
+        if (!send_all(master_fd, psync)) {
+            cerr << "Failed to send PSYNC to master\n";
+            close(master_fd);
+            close(server_fd);
+            return 1;
+        }
+    }
   
   while (true) {
     int client_fd = accept(server_fd, (struct sockaddr *) &client_addr, (socklen_t *) &client_addr_len);
