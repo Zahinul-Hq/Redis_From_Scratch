@@ -571,6 +571,33 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
 
 bool send_all(int fd, const string &data);
 
+enum class RespReadResult {
+    Command,
+    Closed,
+    SocketError,
+    ProtocolError
+};
+
+RespReadResult read_next_resp_command(
+    int fd,
+    string &inbuf,
+    vector<string> &cmd
+) {
+    char buffer[4096];
+    while (true) {
+        int status = parse_resp_array(inbuf, cmd);
+        if (status == 1) return RespReadResult::Command;
+        if (status == -1) return RespReadResult::ProtocolError;
+
+        ssize_t bytes = recv(fd, buffer, sizeof(buffer), 0);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes == 0) return RespReadResult::Closed;
+        if (bytes < 0) return RespReadResult::SocketError;
+
+        inbuf.append(buffer, static_cast<size_t>(bytes));
+    }
+}
+
 bool is_write_command(const vector<string> &cmd) {
     if (cmd.empty()) return false;
 
@@ -627,109 +654,103 @@ string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
 }
 
 void handle_client(int client_fd, ServerRole role) {
-    char buffer[4096];
     string inbuf;
     bool in_multi = false;
     vector<vector<string>> tx_queue;
     unordered_map<string, uint64_t> watched;
 
     while (true) {
-        ssize_t bytes = recv(client_fd, buffer, sizeof(buffer), 0);
-        if (bytes <= 0) {
-            break; // 0 = client disconnected, -1 = error
-        }
-
-        inbuf.append(buffer, static_cast<size_t>(bytes));
-
         vector<string> cmd;
-        int status = 0;
-        while ((status = parse_resp_array(inbuf, cmd)) == 1) {
-            if (cmd.empty()) continue;
+        RespReadResult read_result = read_next_resp_command(client_fd, inbuf, cmd);
+        if (read_result == RespReadResult::Closed) break;
+        if (read_result == RespReadResult::SocketError) {
+            cerr << "Failed to read from client: " << strerror(errno) << "\n";
+            break;
+        }
+        if (read_result == RespReadResult::ProtocolError) {
+            const string err = "-ERR protocol error\r\n";
+            send_all(client_fd, err);
+            break;
+        }
+        if (cmd.empty()) continue;
 
-            string name = to_upper(cmd[0]);
-            string response;
+        string name = to_upper(cmd[0]);
+        string response;
 
-            if (name == "MULTI" && cmd.size() == 1) {
-                if (in_multi) {
-                    response = "-ERR MULTI calls can not be nested\r\n";
-                } else {
-                    in_multi = true;
-                    tx_queue.clear();
-                    response = "+OK\r\n";
-                }
-            } else if (name == "EXEC" && cmd.size() == 1) {
-                if (!in_multi) {
-                    response = "-ERR EXEC without MULTI\r\n";
-                } else {
-                    in_multi = false;
-                    bool dirty = false;
-                    if (!watched.empty()) {
-                        lock_guard<mutex> lock(store_mutex);
-                        for (const auto &[k, ver] : watched) {
-                            find_live(k);
-                            if (key_version(k) != ver) {
-                                dirty = true;
-                                break;
-                            }
-                        }
-                    }
-                    watched.clear();
-                    if (dirty) {
-                        tx_queue.clear();
-                        response = "*-1\r\n";
-                    } else {
-                        // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
-                        response = "*" + to_string(tx_queue.size()) + "\r\n";
-                        for (const auto &qcmd : tx_queue) {
-                            response += execute_and_propagate(qcmd, role);
-                        }
-                        tx_queue.clear();
-                    }
-                }
-            } else if (name == "DISCARD" && cmd.size() == 1) {
-                if (!in_multi) {
-                    response = "-ERR DISCARD without MULTI\r\n";
-                } else {
-                    in_multi = false;
-                    tx_queue.clear();
-                    watched.clear();
-                    response = "+OK\r\n";
-                }
-            } else if (name == "WATCH" && cmd.size() >= 2) {
-                if (in_multi) {
-                    response = "-ERR WATCH inside MULTI is not allowed\r\n";
-                } else {
+        if (name == "MULTI" && cmd.size() == 1) {
+            if (in_multi) {
+                response = "-ERR MULTI calls can not be nested\r\n";
+            } else {
+                in_multi = true;
+                tx_queue.clear();
+                response = "+OK\r\n";
+            }
+        } else if (name == "EXEC" && cmd.size() == 1) {
+            if (!in_multi) {
+                response = "-ERR EXEC without MULTI\r\n";
+            } else {
+                in_multi = false;
+                bool dirty = false;
+                if (!watched.empty()) {
                     lock_guard<mutex> lock(store_mutex);
-                    for (size_t i = 1; i < cmd.size(); ++i) {
-                        find_live(cmd[i]);
-                        watched.try_emplace(cmd[i], key_version(cmd[i]));
+                    for (const auto &[k, ver] : watched) {
+                        find_live(k);
+                        if (key_version(k) != ver) {
+                            dirty = true;
+                            break;
+                        }
                     }
-                    response = "+OK\r\n";
                 }
-            } else if (name == "UNWATCH" && cmd.size() == 1 && !in_multi) {
+                watched.clear();
+                if (dirty) {
+                    tx_queue.clear();
+                    response = "*-1\r\n";
+                } else {
+                    // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
+                    response = "*" + to_string(tx_queue.size()) + "\r\n";
+                    for (const auto &qcmd : tx_queue) {
+                        response += execute_and_propagate(qcmd, role);
+                    }
+                    tx_queue.clear();
+                }
+            }
+        } else if (name == "DISCARD" && cmd.size() == 1) {
+            if (!in_multi) {
+                response = "-ERR DISCARD without MULTI\r\n";
+            } else {
+                in_multi = false;
+                tx_queue.clear();
                 watched.clear();
                 response = "+OK\r\n";
-            } else if (in_multi) {
-                tx_queue.push_back(move(cmd));
-                response = "+QUEUED\r\n";
+            }
+        } else if (name == "WATCH" && cmd.size() >= 2) {
+            if (in_multi) {
+                response = "-ERR WATCH inside MULTI is not allowed\r\n";
             } else {
-                response = execute_and_propagate(cmd, role);
+                lock_guard<mutex> lock(store_mutex);
+                for (size_t i = 1; i < cmd.size(); ++i) {
+                    find_live(cmd[i]);
+                    watched.try_emplace(cmd[i], key_version(cmd[i]));
+                }
+                response = "+OK\r\n";
             }
-
-            if (!send_all(client_fd, response)) {
-                unregister_replica(client_fd);
-                close(client_fd);
-                return;
-            }
-            if (role == ServerRole::Master && name == "PSYNC" && cmd.size() == 3) {
-                register_replica(client_fd);
-            }
+        } else if (name == "UNWATCH" && cmd.size() == 1 && !in_multi) {
+            watched.clear();
+            response = "+OK\r\n";
+        } else if (in_multi) {
+            tx_queue.push_back(move(cmd));
+            response = "+QUEUED\r\n";
+        } else {
+            response = execute_and_propagate(cmd, role);
         }
 
-        if (status == -1) {
-            const char *err = "-ERR protocol error\r\n";
-            send(client_fd, err, strlen(err), 0);
-            break;
+        if (!send_all(client_fd, response)) {
+            unregister_replica(client_fd);
+            close(client_fd);
+            return;
+        }
+        if (role == ServerRole::Master && name == "PSYNC" && cmd.size() == 3) {
+            register_replica(client_fd);
         }
     }
 
@@ -810,6 +831,71 @@ bool read_resp_line(int fd, string &line) {
             return line.size() >= 2 && line[line.size() - 2] == '\r';
         }
     }
+}
+
+bool discard_exact_bytes(int fd, size_t bytes_to_discard) {
+    char buffer[4096];
+    while (bytes_to_discard > 0) {
+        size_t chunk_size = min(bytes_to_discard, sizeof(buffer));
+        ssize_t bytes = recv(fd, buffer, chunk_size, 0);
+        if (bytes < 0 && errno == EINTR) continue;
+        if (bytes <= 0) return false;
+        bytes_to_discard -= static_cast<size_t>(bytes);
+    }
+    return true;
+}
+
+bool receive_full_sync(int fd) {
+    string response;
+    if (!read_resp_line(fd, response) || !response.starts_with("+FULLRESYNC ")) {
+        cerr << "Failed to read FULLRESYNC response from master\n";
+        return false;
+    }
+
+    string rdb_header;
+    if (!read_resp_line(fd, rdb_header) || rdb_header.size() < 4 ||
+        rdb_header[0] != '$' || rdb_header.back() != '\n' ||
+        rdb_header[rdb_header.size() - 2] != '\r') {
+        cerr << "Invalid RDB bulk header from master\n";
+        return false;
+    }
+
+    size_t rdb_size = 0;
+    if (!parse_nonneg_int(
+            rdb_header, 1, rdb_header.size() - 2, rdb_size)) {
+        cerr << "Invalid RDB bulk length from master\n";
+        return false;
+    }
+    if (!discard_exact_bytes(fd, rdb_size)) {
+        cerr << "Failed to read RDB payload from master\n";
+        return false;
+    }
+    return true;
+}
+
+void read_replication_commands(int master_fd) {
+    string inbuf;
+
+    while (true) {
+        vector<string> cmd;
+        RespReadResult read_result = read_next_resp_command(master_fd, inbuf, cmd);
+        if (read_result == RespReadResult::Closed) {
+            cerr << "Replication connection closed by master\n";
+            break;
+        }
+        if (read_result == RespReadResult::SocketError) {
+            cerr << "Failed to read replication stream from master: "
+                 << strerror(errno) << "\n";
+            break;
+        }
+        if (read_result == RespReadResult::ProtocolError) {
+            cerr << "Invalid command received from master\n";
+            break;
+        }
+        if (!cmd.empty()) execute_command(cmd, ServerRole::Replica);
+    }
+
+    close(master_fd);
 }
 
 bool send_and_expect_reply(
@@ -962,7 +1048,14 @@ int main(int argc, char **argv) {
             close(server_fd);
             return 1;
         }
-        
+
+        if (!receive_full_sync(master_fd)) {
+            close(master_fd);
+            close(server_fd);
+            return 1;
+        }
+
+        thread(read_replication_commands, master_fd).detach();
     }
   
   while (true) {
