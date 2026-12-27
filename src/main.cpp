@@ -140,6 +140,15 @@ struct MasterEndpoint {
 
 constexpr char master_replid[] = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 constexpr uint64_t master_repl_offset = 0;
+constexpr char empty_rdb[] =
+    "\x52\x45\x44\x49\x53\x30\x30\x31\x31\xfa\x09\x72"
+    "\x65\x64\x69\x73\x2d\x76\x65\x72\x05\x37\x2e\x32"
+    "\x2e\x30\xfa\x0a\x72\x65\x64\x69\x73\x2d\x62\x69"
+    "\x74\x73\xc0\x40\xfa\x05\x63\x74\x69\x6d\x65\xc2"
+    "\x6d\x08\xbc\x65\xfa\x08\x75\x73\x65\x64\x2d\x6d"
+    "\x65\x6d\xc2\xb0\xc4\x10\x00\xfa\x08\x61\x6f\x66"
+    "\x2d\x62\x61\x73\x65\xc0\x00\xff\xf0\x6e\x3b\xfe"
+    "\xc0\xff\x5a\xa2";
 
 string server_role_name(ServerRole role) {
     switch (role) {
@@ -180,6 +189,9 @@ unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 unordered_map<string, uint64_t> key_versions;
 mutex store_mutex;
 condition_variable stream_cv;
+mutex replicas_mutex;
+mutex propagation_mutex;
+vector<int> replica_fds;
 
 uint64_t key_version(const string &key) {
     auto it = key_versions.find(key);
@@ -208,6 +220,8 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
             } else if (name == "PSYNC" && cmd.size() == 3) {
                 response = "+FULLRESYNC " + string(master_replid) + " " +
                            to_string(master_repl_offset) + "\r\n";
+                response += "$" + to_string(sizeof(empty_rdb) - 1) + "\r\n";
+                response.append(empty_rdb, sizeof(empty_rdb) - 1);
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
                     response = encode_bulk_string(
@@ -555,6 +569,63 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
     return response;
 }
 
+bool send_all(int fd, const string &data);
+
+bool is_write_command(const vector<string> &cmd) {
+    if (cmd.empty()) return false;
+
+    string name = to_upper(cmd[0]);
+    return name == "SET" || name == "INCR" || name == "XADD" ||
+           name == "LPUSH" || name == "RPUSH" || name == "LPOP";
+}
+
+string encode_resp_command(const vector<string> &cmd) {
+    string encoded = "*" + to_string(cmd.size()) + "\r\n";
+    for (const string &arg : cmd) {
+        encoded += encode_bulk_string(arg);
+    }
+    return encoded;
+}
+
+void register_replica(int fd) {
+    lock_guard<mutex> lock(replicas_mutex);
+    if (find(replica_fds.begin(), replica_fds.end(), fd) == replica_fds.end()) {
+        replica_fds.push_back(fd);
+    }
+}
+
+void unregister_replica(int fd) {
+    lock_guard<mutex> lock(replicas_mutex);
+    replica_fds.erase(remove(replica_fds.begin(), replica_fds.end(), fd), replica_fds.end());
+}
+
+void propagate_command(const vector<string> &cmd) {
+    const string encoded = encode_resp_command(cmd);
+    lock_guard<mutex> lock(replicas_mutex);
+    auto it = replica_fds.begin();
+    while (it != replica_fds.end()) {
+        if (!send_all(*it, encoded)) {
+            cerr << "Failed to propagate command to replica\n";
+            it = replica_fds.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
+    if (role != ServerRole::Master || !is_write_command(cmd)) {
+        return execute_command(cmd, role);
+    }
+
+    lock_guard<mutex> lock(propagation_mutex);
+    string response = execute_command(cmd, role);
+    if (!response.empty() && response[0] != '-') {
+        propagate_command(cmd);
+    }
+    return response;
+}
+
 void handle_client(int client_fd, ServerRole role) {
     char buffer[4096];
     string inbuf;
@@ -610,7 +681,7 @@ void handle_client(int client_fd, ServerRole role) {
                         // shortcut: each queued command locks store_mutex individually; hold one lock across EXEC if cross-client atomicity is needed.
                         response = "*" + to_string(tx_queue.size()) + "\r\n";
                         for (const auto &qcmd : tx_queue) {
-                            response += execute_command(qcmd, role);
+                            response += execute_and_propagate(qcmd, role);
                         }
                         tx_queue.clear();
                     }
@@ -642,10 +713,17 @@ void handle_client(int client_fd, ServerRole role) {
                 tx_queue.push_back(move(cmd));
                 response = "+QUEUED\r\n";
             } else {
-                response = execute_command(cmd, role);
+                response = execute_and_propagate(cmd, role);
             }
 
-            send(client_fd, response.data(), response.size(), 0);
+            if (!send_all(client_fd, response)) {
+                unregister_replica(client_fd);
+                close(client_fd);
+                return;
+            }
+            if (role == ServerRole::Master && name == "PSYNC" && cmd.size() == 3) {
+                register_replica(client_fd);
+            }
         }
 
         if (status == -1) {
@@ -655,6 +733,7 @@ void handle_client(int client_fd, ServerRole role) {
         }
     }
 
+    unregister_replica(client_fd);
     close(client_fd);
 }
 int connect_to_master(const MasterEndpoint &master) {
@@ -754,7 +833,6 @@ bool send_and_expect_reply(
         cerr << "Unexpected response to " << command_name << " from master\n";
         return false;
     }
-
     return true;
 }
 
@@ -884,6 +962,7 @@ int main(int argc, char **argv) {
             close(server_fd);
             return 1;
         }
+        
     }
   
   while (true) {
@@ -895,6 +974,6 @@ int main(int argc, char **argv) {
   }
 
   close(server_fd);
-
   return 0;
+
 }
