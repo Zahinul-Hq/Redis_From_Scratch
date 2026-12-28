@@ -140,7 +140,9 @@ struct MasterEndpoint {
 };
 
 constexpr char master_replid[] = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
-constexpr uint64_t master_repl_offset = 0;
+uint64_t master_repl_offset = 0;
+uint64_t last_write_offset = 0;
+uint64_t last_getack_write_offset = 0;
 constexpr char empty_rdb[] =
     "\x52\x45\x44\x49\x53\x30\x30\x31\x31\xfa\x09\x72"
     "\x65\x64\x69\x73\x2d\x76\x65\x72\x05\x37\x2e\x32"
@@ -190,9 +192,20 @@ unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 unordered_map<string, uint64_t> key_versions;
 mutex store_mutex;
 condition_variable stream_cv;
+struct ReplicaInfo {
+    int fd;
+    uint64_t ack_offset = 0;
+};
+
 mutex replicas_mutex;
+condition_variable wait_cv;
 mutex propagation_mutex;
-vector<int> replica_fds;
+vector<ReplicaInfo> replicas;
+
+uint64_t current_repl_offset() {
+    lock_guard<mutex> lock(replicas_mutex);
+    return master_repl_offset;
+}
 
 uint64_t key_version(const string &key) {
     auto it = key_versions.find(key);
@@ -220,18 +233,15 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                 response = "+OK\r\n";
             } else if (name == "PSYNC" && cmd.size() == 3) {
                 response = "+FULLRESYNC " + string(master_replid) + " " +
-                           to_string(master_repl_offset) + "\r\n";
+                           to_string(current_repl_offset()) + "\r\n";
                 response += "$" + to_string(sizeof(empty_rdb) - 1) + "\r\n";
                 response.append(empty_rdb, sizeof(empty_rdb) - 1);
-            }else if(name == "REPLCONF" && cmd.size() == 3) {
-                response = "+OK\r\n";
-            
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
                     response = encode_bulk_string(
                         "# Replication\r\nrole:" + server_role_name(role) +
                         "\r\nmaster_replid:" + master_replid +
-                        "\r\nmaster_repl_offset:" + to_string(master_repl_offset) + "\r\n");
+                        "\r\nmaster_repl_offset:" + to_string(current_repl_offset()) + "\r\n");
                 } else {
                     response = encode_bulk_string("");
                 }
@@ -621,28 +631,101 @@ string encode_resp_command(const vector<string> &cmd) {
 
 void register_replica(int fd) {
     lock_guard<mutex> lock(replicas_mutex);
-    if (find(replica_fds.begin(), replica_fds.end(), fd) == replica_fds.end()) {
-        replica_fds.push_back(fd);
+    auto it = find_if(replicas.begin(), replicas.end(),
+                      [fd](const ReplicaInfo &r) { return r.fd == fd; });
+    if (it == replicas.end()) {
+        replicas.push_back(ReplicaInfo{fd, 0});
     }
 }
 
 void unregister_replica(int fd) {
     lock_guard<mutex> lock(replicas_mutex);
-    replica_fds.erase(remove(replica_fds.begin(), replica_fds.end(), fd), replica_fds.end());
+    size_t old_size = replicas.size();
+    replicas.erase(remove_if(replicas.begin(), replicas.end(),
+                             [fd](const ReplicaInfo &r) { return r.fd == fd; }),
+                   replicas.end());
+    if (replicas.size() != old_size) {
+        wait_cv.notify_all();
+    }
+}
+
+void update_replica_ack(int fd, uint64_t offset) {
+    lock_guard<mutex> lock(replicas_mutex);
+    for (auto &r : replicas) {
+        if (r.fd == fd) {
+            if (offset > r.ack_offset) {
+                r.ack_offset = offset;
+            }
+            wait_cv.notify_all();
+            return;
+        }
+    }
+}
+
+bool broadcast_to_replicas_locked(const string &encoded) {
+    bool sent_any = false;
+    auto it = replicas.begin();
+    while (it != replicas.end()) {
+        if (!send_all(it->fd, encoded)) {
+            cerr << "Failed to propagate command to replica\n";
+            it = replicas.erase(it);
+        } else {
+            sent_any = true;
+            ++it;
+        }
+    }
+    return sent_any;
 }
 
 void propagate_command(const vector<string> &cmd) {
     const string encoded = encode_resp_command(cmd);
     lock_guard<mutex> lock(replicas_mutex);
-    auto it = replica_fds.begin();
-    while (it != replica_fds.end()) {
-        if (!send_all(*it, encoded)) {
-            cerr << "Failed to propagate command to replica\n";
-            it = replica_fds.erase(it);
-        } else {
-            ++it;
-        }
+    if (replicas.empty()) return;
+    if (broadcast_to_replicas_locked(encoded)) {
+        master_repl_offset += encoded.size();
+        last_write_offset = master_repl_offset;
     }
+}
+
+string handle_wait(long long num_replicas, long long timeout_ms) {
+    unique_lock<mutex> lock(replicas_mutex);
+    if (replicas.empty()) {
+        return encode_integer(0);
+    }
+
+    uint64_t target_offset = last_write_offset;
+    if (target_offset == 0) {
+        return encode_integer(static_cast<long long>(replicas.size()));
+    }
+
+    auto count_acked = [&]() -> long long {
+        long long count = 0;
+        for (const auto &r : replicas) {
+            if (r.ack_offset >= target_offset) ++count;
+        }
+        return count;
+    };
+
+    long long acked = count_acked();
+    if (acked < num_replicas && last_write_offset > last_getack_write_offset) {
+        const string getack = encode_resp_command({"REPLCONF", "GETACK", "*"});
+        if (!broadcast_to_replicas_locked(getack)) {
+            wait_cv.notify_all();
+            return encode_integer(0);
+        }
+        master_repl_offset += getack.size();
+        last_getack_write_offset = last_write_offset;
+    }
+
+    if (acked < num_replicas) {
+        auto deadline = chrono::steady_clock::now() + chrono::milliseconds(timeout_ms);
+        wait_cv.wait_until(lock, deadline, [&] {
+            return count_acked() >= num_replicas || replicas.empty();
+        });
+        acked = count_acked();
+    }
+
+    return encode_integer(acked);
 }
 
 string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
@@ -742,6 +825,22 @@ void handle_client(int client_fd, ServerRole role) {
         } else if (name == "UNWATCH" && cmd.size() == 1 && !in_multi) {
             watched.clear();
             response = "+OK\r\n";
+        } else if (role == ServerRole::Master && name == "REPLCONF" &&
+                   cmd.size() == 3 && to_upper(cmd[1]) == "ACK") {
+            size_t offset = 0;
+            if (parse_nonneg_int(cmd[2], 0, cmd[2].size(), offset)) {
+                update_replica_ack(client_fd, static_cast<uint64_t>(offset));
+            }
+            continue;
+        } else if (name == "WAIT" && cmd.size() == 3) {
+            long long num_replicas = 0;
+            long long timeout_ms = 0;
+            if (!parse_int(cmd[1], num_replicas) || num_replicas < 0 ||
+                !parse_int(cmd[2], timeout_ms) || timeout_ms < 0) {
+                response = "-ERR value is not an integer or out of range\r\n";
+            } else {
+                response = handle_wait(num_replicas, timeout_ms);
+            }
         } else if (in_multi) {
             tx_queue.push_back(move(cmd));
             response = "+QUEUED\r\n";
