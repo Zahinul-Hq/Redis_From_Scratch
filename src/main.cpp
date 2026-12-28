@@ -139,6 +139,13 @@ struct MasterEndpoint {
     string port;
 };
 
+struct ServerConfig {
+    string dir;
+    string dbfilename;
+};
+
+ServerConfig server_config;
+
 constexpr char master_replid[] = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb";
 uint64_t master_repl_offset = 0;
 uint64_t last_write_offset = 0;
@@ -244,6 +251,20 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                         "\r\nmaster_repl_offset:" + to_string(current_repl_offset()) + "\r\n");
                 } else {
                     response = encode_bulk_string("");
+                }
+            } else if (name == "CONFIG" && cmd.size() >= 3 && to_upper(cmd[1]) == "GET") {
+                vector<pair<string, string>> matches;
+                for (size_t i = 2; i < cmd.size(); ++i) {
+                    string param = to_upper(cmd[i]);
+                    if (param == "DIR") {
+                        matches.emplace_back("dir", server_config.dir);
+                    } else if (param == "DBFILENAME") {
+                        matches.emplace_back("dbfilename", server_config.dbfilename);
+                    }
+                }
+                response = "*" + to_string(matches.size() * 2) + "\r\n";
+                for (const auto &[k, v] : matches) {
+                    response += encode_bulk_string(k) + encode_bulk_string(v);
                 }
             } else if (name == "UNWATCH" && cmd.size() == 1) {
                 response = "+OK\r\n";
@@ -1084,6 +1105,18 @@ int main(int argc, char **argv) {
 
             master_endpoint = MasterEndpoint{host, master_port};
             server_role = ServerRole::Replica;
+        } else if (arg == "--dir") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --dir\n";
+                return 1;
+            }
+            server_config.dir = argv[++i];
+        } else if (arg == "--dbfilename") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --dbfilename\n";
+                return 1;
+            }
+            server_config.dbfilename = argv[++i];
         } 
     }
   
