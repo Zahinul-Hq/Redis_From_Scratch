@@ -230,6 +230,196 @@ unordered_map<string, Entry>::iterator find_live(const string &key) {
     return it;
 }
 
+bool read_byte(const vector<uint8_t> &buf, size_t &pos, uint8_t &out) {
+    if (pos >= buf.size()) return false;
+    out = buf[pos++];
+    return true;
+}
+
+bool read_u16_le(const vector<uint8_t> &buf, size_t &pos, uint16_t &out) {
+    if (buf.size() - pos < 2) return false;
+    out = static_cast<uint16_t>(buf[pos]) |
+          (static_cast<uint16_t>(buf[pos + 1]) << 8);
+    pos += 2;
+    return true;
+}
+
+bool read_u32_le(const vector<uint8_t> &buf, size_t &pos, uint32_t &out) {
+    if (buf.size() - pos < 4) return false;
+    out = 0;
+    for (int i = 0; i < 4; ++i) {
+        out |= static_cast<uint32_t>(buf[pos + i]) << (8 * i);
+    }
+    pos += 4;
+    return true;
+}
+
+bool read_u64_le(const vector<uint8_t> &buf, size_t &pos, uint64_t &out) {
+    if (buf.size() - pos < 8) return false;
+    out = 0;
+    for (int i = 0; i < 8; ++i) {
+        out |= static_cast<uint64_t>(buf[pos + i]) << (8 * i);
+    }
+    pos += 8;
+    return true;
+}
+
+bool read_rdb_length(const vector<uint8_t> &buf, size_t &pos, uint64_t &len, bool &is_encoded) {
+    uint8_t first = 0;
+    if (!read_byte(buf, pos, first)) return false;
+
+    uint8_t tag = first >> 6;
+    is_encoded = false;
+    if (tag == 0b00) {
+        len = first & 0x3F;
+    } else if (tag == 0b01) {
+        uint8_t second = 0;
+        if (!read_byte(buf, pos, second)) return false;
+        len = (static_cast<uint64_t>(first & 0x3F) << 8) | second;
+    } else if (tag == 0b10) {
+        if (buf.size() - pos < 4) return false;
+        len = (static_cast<uint64_t>(buf[pos]) << 24) |
+              (static_cast<uint64_t>(buf[pos + 1]) << 16) |
+              (static_cast<uint64_t>(buf[pos + 2]) << 8) |
+              static_cast<uint64_t>(buf[pos + 3]);
+        pos += 4;
+    } else {
+        is_encoded = true;
+        len = first & 0x3F;
+    }
+    return true;
+}
+
+bool read_rdb_string(const vector<uint8_t> &buf, size_t &pos, string &out) {
+    uint64_t len = 0;
+    bool is_encoded = false;
+    if (!read_rdb_length(buf, pos, len, is_encoded)) return false;
+
+    if (!is_encoded) {
+        if (buf.size() - pos < len) return false;
+        out.assign(reinterpret_cast<const char *>(buf.data() + pos), len);
+        pos += static_cast<size_t>(len);
+        return true;
+    }
+
+    if (len == 0) {
+        uint8_t val = 0;
+        if (!read_byte(buf, pos, val)) return false;
+        out = to_string(static_cast<int8_t>(val));
+        return true;
+    } else if (len == 1) {
+        uint16_t val = 0;
+        if (!read_u16_le(buf, pos, val)) return false;
+        out = to_string(static_cast<int16_t>(val));
+        return true;
+    } else if (len == 2) {
+        uint32_t val = 0;
+        if (!read_u32_le(buf, pos, val)) return false;
+        out = to_string(static_cast<int32_t>(val));
+        return true;
+    }
+    return false;
+}
+
+void load_rdb_file(const string &dir, const string &dbfilename) {
+    if (dbfilename.empty()) return;
+
+    filesystem::path rdb_path = dir.empty()
+        ? filesystem::path(dbfilename)
+        : (filesystem::path(dir) / dbfilename);
+    ifstream file(rdb_path, ios::binary);
+    if (!file) return;
+
+    vector<uint8_t> buf(
+        (istreambuf_iterator<char>(file)),
+        istreambuf_iterator<char>()
+    );
+    if (buf.size() < 9 || memcmp(buf.data(), "REDIS", 5) != 0) {
+        cerr << "Invalid RDB header: " << rdb_path << "\n";
+        return;
+    }
+
+    size_t pos = 9;
+    uint8_t opcode = 0;
+    while (read_byte(buf, pos, opcode)) {
+        if (opcode == 0xFF) break;
+
+        if (opcode == 0xFA) {
+            string meta_key, meta_val;
+            if (!read_rdb_string(buf, pos, meta_key) ||
+                !read_rdb_string(buf, pos, meta_val)) {
+                cerr << "Invalid RDB metadata section\n";
+                return;
+            }
+            continue;
+        }
+        if (opcode == 0xFE) {
+            uint64_t db_index = 0;
+            bool is_encoded = false;
+            if (!read_rdb_length(buf, pos, db_index, is_encoded) || is_encoded) {
+                cerr << "Invalid RDB database selector\n";
+                return;
+            }
+            continue;
+        }
+        if (opcode == 0xFB) {
+            uint64_t hash_size = 0, expire_size = 0;
+            bool enc1 = false, enc2 = false;
+            if (!read_rdb_length(buf, pos, hash_size, enc1) || enc1 ||
+                !read_rdb_length(buf, pos, expire_size, enc2) || enc2) {
+                cerr << "Invalid RDB hash table size\n";
+                return;
+            }
+            continue;
+        }
+
+        optional<uint64_t> expire_ms;
+        uint8_t value_type = opcode;
+        if (opcode == 0xFD) {
+            uint32_t expire_sec = 0;
+            if (!read_u32_le(buf, pos, expire_sec) ||
+                !read_byte(buf, pos, value_type)) {
+                cerr << "Invalid RDB seconds expiry\n";
+                return;
+            }
+            expire_ms = static_cast<uint64_t>(expire_sec) * 1000ULL;
+        } else if (opcode == 0xFC) {
+            uint64_t ts = 0;
+            if (!read_u64_le(buf, pos, ts) ||
+                !read_byte(buf, pos, value_type)) {
+                cerr << "Invalid RDB milliseconds expiry\n";
+                return;
+            }
+            expire_ms = ts;
+        }
+
+        if (value_type != 0x00) {
+            cerr << "Unsupported RDB value type: " << static_cast<int>(value_type) << "\n";
+            return;
+        }
+
+        string key, value;
+        if (!read_rdb_string(buf, pos, key) || !read_rdb_string(buf, pos, value)) {
+            cerr << "Invalid RDB key-value entry\n";
+            return;
+        }
+
+        optional<chrono::steady_clock::time_point> expires_at;
+        if (expire_ms) {
+            auto sys_now = chrono::system_clock::now();
+            auto now_ms = static_cast<uint64_t>(
+                chrono::duration_cast<chrono::milliseconds>(sys_now.time_since_epoch()).count());
+            if (*expire_ms <= now_ms) {
+                continue;
+            }
+            uint64_t remaining_ms = *expire_ms - now_ms;
+            expires_at = chrono::steady_clock::now() + chrono::milliseconds(remaining_ms);
+        }
+
+        store[move(key)] = Entry{move(value), expires_at};
+    }
+}
+
 string execute_command(const vector<string> &cmd, ServerRole role) {
     string name = to_upper(cmd[0]);
     string response;
@@ -265,6 +455,34 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                 response = "*" + to_string(matches.size() * 2) + "\r\n";
                 for (const auto &[k, v] : matches) {
                     response += encode_bulk_string(k) + encode_bulk_string(v);
+                }
+            } else if (name == "KEYS" && cmd.size() == 2) {
+                if (cmd[1] != "*") {
+                    response = "*0\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto now = chrono::steady_clock::now();
+                    vector<string> keys;
+                    for (auto it = store.begin(); it != store.end(); ) {
+                        if (it->second.expires_at && now >= *it->second.expires_at) {
+                            ++key_versions[it->first];
+                            it = store.erase(it);
+                        } else {
+                            keys.push_back(it->first);
+                            ++it;
+                        }
+                    }
+                    for (const auto &[k, lst] : lists) {
+                        if (!lst.empty()) keys.push_back(k);
+                    }
+                    for (const auto &[k, st] : streams) {
+                        (void)st;
+                        keys.push_back(k);
+                    }
+                    response = "*" + to_string(keys.size()) + "\r\n";
+                    for (const string &k : keys) {
+                        response += encode_bulk_string(k);
+                    }
                 }
             } else if (name == "UNWATCH" && cmd.size() == 1) {
                 response = "+OK\r\n";
@@ -1119,6 +1337,8 @@ int main(int argc, char **argv) {
             server_config.dbfilename = argv[++i];
         } 
     }
+
+    load_rdb_file(server_config.dir, server_config.dbfilename);
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
