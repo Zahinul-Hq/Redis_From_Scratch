@@ -1000,7 +1000,29 @@ bool parse_active_incr_filename(const filesystem::path &manifest_path, string &o
     return !out.empty();
 }
 
-bool init_aof() {
+void replay_aof_file(const filesystem::path &aof_file, ServerRole role) {
+    ifstream in(aof_file, ios::binary);
+    if (!in) return;
+
+    string buf(
+        (istreambuf_iterator<char>(in)),
+        istreambuf_iterator<char>()
+    );
+    while (!buf.empty()) {
+        vector<string> cmd;
+        int status = parse_resp_array(buf, cmd);
+        if (status == 1) {
+            if (!cmd.empty()) {
+                execute_command(cmd, role);
+            }
+        } else {
+            cerr << "Failed to replay remaining AOF data from " << aof_file << "\n";
+            break;
+        }
+    }
+}
+
+bool init_aof(ServerRole role) {
     if (to_upper(server_config.appendonly) != "YES") return true;
 
     filesystem::path aof_dir =
@@ -1014,7 +1036,8 @@ bool init_aof() {
 
     filesystem::path manifest_file = aof_dir / (server_config.appendfilename + ".manifest");
     string incr_filename;
-    if (filesystem::exists(manifest_file)) {
+    bool manifest_existed = filesystem::exists(manifest_file);
+    if (manifest_existed) {
         if (!parse_active_incr_filename(manifest_file, incr_filename)) {
             cerr << "No incremental AOF file found in manifest " << manifest_file << "\n";
             return false;
@@ -1035,6 +1058,10 @@ bool init_aof() {
     }
 
     filesystem::path aof_file = aof_dir / incr_filename;
+    if (manifest_existed) {
+        replay_aof_file(aof_file, role);
+    }
+
     aof_fd = open(aof_file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (aof_fd < 0) {
         cerr << "Failed to open AOF file " << aof_file << ": " << strerror(errno) << "\n";
@@ -1463,7 +1490,7 @@ int main(int argc, char **argv) {
 
     load_rdb_file(server_config.dir, server_config.dbfilename);
 
-    if (!init_aof()) {
+    if (!init_aof(server_role)) {
         return 1;
     }
   
