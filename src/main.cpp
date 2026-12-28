@@ -142,6 +142,10 @@ struct MasterEndpoint {
 struct ServerConfig {
     string dir;
     string dbfilename;
+    string appendonly = "no";
+    string appenddirname = "appendonlydir";
+    string appendfilename = "appendonly.aof";
+    string appendfsync = "everysec";
 };
 
 ServerConfig server_config;
@@ -450,6 +454,14 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                         matches.emplace_back("dir", server_config.dir);
                     } else if (param == "DBFILENAME") {
                         matches.emplace_back("dbfilename", server_config.dbfilename);
+                    } else if (param == "APPENDONLY") {
+                        matches.emplace_back("appendonly", server_config.appendonly);
+                    } else if (param == "APPENDDIRNAME") {
+                        matches.emplace_back("appenddirname", server_config.appenddirname);
+                    } else if (param == "APPENDFILENAME") {
+                        matches.emplace_back("appendfilename", server_config.appendfilename);
+                    } else if (param == "APPENDFSYNC") {
+                        matches.emplace_back("appendfsync", server_config.appendfsync);
                     }
                 }
                 response = "*" + to_string(matches.size() * 2) + "\r\n";
@@ -1289,6 +1301,7 @@ int main(int argc, char **argv) {
   size_t port = 6379;
   ServerRole server_role = ServerRole::Master;
   optional<MasterEndpoint> master_endpoint;
+  server_config.dir = filesystem::current_path().string();
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--port") {
@@ -1335,10 +1348,66 @@ int main(int argc, char **argv) {
                 return 1;
             }
             server_config.dbfilename = argv[++i];
+        } else if (arg == "--appendonly") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --appendonly\n";
+                return 1;
+            }
+            server_config.appendonly = argv[++i];
+        } else if (arg == "--appenddirname") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --appenddirname\n";
+                return 1;
+            }
+            server_config.appenddirname = argv[++i];
+        } else if (arg == "--appendfilename") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --appendfilename\n";
+                return 1;
+            }
+            server_config.appendfilename = argv[++i];
+        } else if (arg == "--appendfsync") {
+            if (i + 1 >= argc) {
+                cerr << "Missing value for --appendfsync\n";
+                return 1;
+            }
+            server_config.appendfsync = argv[++i];
         } 
     }
 
     load_rdb_file(server_config.dir, server_config.dbfilename);
+
+    if (to_upper(server_config.appendonly) == "YES") {
+        filesystem::path aof_dir =
+            filesystem::path(server_config.dir) / server_config.appenddirname;
+        error_code ec;
+        filesystem::create_directories(aof_dir, ec);
+        if (ec) {
+            cerr << "Failed to create AOF directory " << aof_dir << ": " << ec.message() << "\n";
+            return 1;
+        }
+        string incr_filename = server_config.appendfilename + ".1.incr.aof";
+        filesystem::path aof_file = aof_dir / incr_filename;
+        ofstream out(aof_file, ios::binary | ios::app);
+        if (!out) {
+            cerr << "Failed to create AOF file " << aof_file << "\n";
+            return 1;
+        }
+        filesystem::path manifest_file = aof_dir / (server_config.appendfilename + ".manifest");
+        if (!filesystem::exists(manifest_file)) {
+            ofstream manifest_out(manifest_file, ios::binary | ios::trunc);
+            if (!manifest_out) {
+                cerr << "Failed to create AOF manifest " << manifest_file << "\n";
+                return 1;
+            }
+            manifest_out << "file " << incr_filename << " seq 1 type i\n";
+            manifest_out.flush();
+            if (!manifest_out) {
+                cerr << "Failed to write AOF manifest " << manifest_file << "\n";
+                return 1;
+            }
+        }
+    }
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (server_fd < 0) {
