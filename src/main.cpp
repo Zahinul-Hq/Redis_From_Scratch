@@ -76,7 +76,7 @@ bool parse_range_id(const string &s, bool is_end, pair<uint64_t, uint64_t> &out)
     }
     return parse_stream_id(s, out);
 }
-int parse_resp_array(string &buf, vector<string> &out) {
+int parse_resp_array(string &buf, vector<string> &out, size_t *consumed_bytes = nullptr) {
     if (buf.empty()) return 0;
     if (buf[0] != '*') return -1;
 
@@ -109,6 +109,7 @@ int parse_resp_array(string &buf, vector<string> &out) {
     }
 
     // Only remove consumed bytes once the entire command succeeded
+    if (consumed_bytes) *consumed_bytes = pos;
     buf.erase(0, pos);
     out = move(args);
     return 1;
@@ -222,6 +223,9 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                            to_string(master_repl_offset) + "\r\n";
                 response += "$" + to_string(sizeof(empty_rdb) - 1) + "\r\n";
                 response.append(empty_rdb, sizeof(empty_rdb) - 1);
+            }else if(name == "REPLCONF" && cmd.size() == 3) {
+                response = "+OK\r\n";
+            
             } else if (name == "INFO" && (cmd.size() == 1 || cmd.size() == 2)) {
                 if (cmd.size() == 1 || to_upper(cmd[1]) == "REPLICATION") {
                     response = encode_bulk_string(
@@ -581,11 +585,12 @@ enum class RespReadResult {
 RespReadResult read_next_resp_command(
     int fd,
     string &inbuf,
-    vector<string> &cmd
+    vector<string> &cmd,
+    size_t *command_bytes = nullptr
 ) {
     char buffer[4096];
     while (true) {
-        int status = parse_resp_array(inbuf, cmd);
+        int status = parse_resp_array(inbuf, cmd, command_bytes);
         if (status == 1) return RespReadResult::Command;
         if (status == -1) return RespReadResult::ProtocolError;
 
@@ -796,6 +801,7 @@ int connect_to_master(const MasterEndpoint &master) {
 
     return master_fd;
 }
+
 bool send_all(int fd, const string &data) {
     size_t sent = 0;
 
@@ -875,10 +881,13 @@ bool receive_full_sync(int fd) {
 
 void read_replication_commands(int master_fd) {
     string inbuf;
+    uint64_t processed_offset = 0;
 
     while (true) {
         vector<string> cmd;
-        RespReadResult read_result = read_next_resp_command(master_fd, inbuf, cmd);
+        size_t command_bytes = 0;
+        RespReadResult read_result =
+            read_next_resp_command(master_fd, inbuf, cmd, &command_bytes);
         if (read_result == RespReadResult::Closed) {
             cerr << "Replication connection closed by master\n";
             break;
@@ -892,7 +901,20 @@ void read_replication_commands(int master_fd) {
             cerr << "Invalid command received from master\n";
             break;
         }
-        if (!cmd.empty()) execute_command(cmd, ServerRole::Replica);
+        if (!cmd.empty()) {
+            execute_command(cmd, ServerRole::Replica);
+            if (cmd.size() == 3 && to_upper(cmd[0]) == "REPLCONF" &&
+                to_upper(cmd[1]) == "GETACK") {
+                const string ack = encode_resp_command({
+                    "REPLCONF", "ACK", to_string(processed_offset)
+                });
+                if (!send_all(master_fd, ack)) {
+                    cerr << "Failed to send replication ACK to master\n";
+                    break;
+                }
+            }
+            processed_offset += static_cast<uint64_t>(command_bytes);
+        }
     }
 
     close(master_fd);
