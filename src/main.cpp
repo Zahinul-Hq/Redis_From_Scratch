@@ -16,6 +16,7 @@
 #include <cstring>
 #include <thread>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -211,6 +212,8 @@ struct ReplicaInfo {
 mutex replicas_mutex;
 condition_variable wait_cv;
 mutex propagation_mutex;
+mutex aof_mutex;
+int aof_fd = -1;
 vector<ReplicaInfo> replicas;
 
 uint64_t current_repl_offset() {
@@ -979,6 +982,88 @@ string handle_wait(long long num_replicas, long long timeout_ms) {
     return encode_integer(acked);
 }
 
+bool parse_active_incr_filename(const filesystem::path &manifest_path, string &out) {
+    ifstream in(manifest_path);
+    if (!in) return false;
+
+    out.clear();
+    string line;
+    while (getline(in, line)) {
+        istringstream iss(line);
+        string kw_file, filename, kw_seq, seq, kw_type, type;
+        if (iss >> kw_file >> filename >> kw_seq >> seq >> kw_type >> type) {
+            if (kw_file == "file" && kw_seq == "seq" && kw_type == "type" && type == "i") {
+                out = filename;
+            }
+        }
+    }
+    return !out.empty();
+}
+
+bool init_aof() {
+    if (to_upper(server_config.appendonly) != "YES") return true;
+
+    filesystem::path aof_dir =
+        filesystem::path(server_config.dir) / server_config.appenddirname;
+    error_code ec;
+    filesystem::create_directories(aof_dir, ec);
+    if (ec) {
+        cerr << "Failed to create AOF directory " << aof_dir << ": " << ec.message() << "\n";
+        return false;
+    }
+
+    filesystem::path manifest_file = aof_dir / (server_config.appendfilename + ".manifest");
+    string incr_filename;
+    if (filesystem::exists(manifest_file)) {
+        if (!parse_active_incr_filename(manifest_file, incr_filename)) {
+            cerr << "No incremental AOF file found in manifest " << manifest_file << "\n";
+            return false;
+        }
+    } else {
+        incr_filename = server_config.appendfilename + ".1.incr.aof";
+        ofstream manifest_out(manifest_file, ios::binary | ios::trunc);
+        if (!manifest_out) {
+            cerr << "Failed to create AOF manifest " << manifest_file << "\n";
+            return false;
+        }
+        manifest_out << "file " << incr_filename << " seq 1 type i\n";
+        manifest_out.flush();
+        if (!manifest_out) {
+            cerr << "Failed to write AOF manifest " << manifest_file << "\n";
+            return false;
+        }
+    }
+
+    filesystem::path aof_file = aof_dir / incr_filename;
+    aof_fd = open(aof_file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (aof_fd < 0) {
+        cerr << "Failed to open AOF file " << aof_file << ": " << strerror(errno) << "\n";
+        return false;
+    }
+    return true;
+}
+
+void append_to_aof(const vector<string> &cmd) {
+    if (aof_fd < 0) return;
+
+    const string encoded = encode_resp_command(cmd);
+    lock_guard<mutex> lock(aof_mutex);
+    size_t written = 0;
+    while (written < encoded.size()) {
+        ssize_t n = write(aof_fd, encoded.data() + written, encoded.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            cerr << "Failed to write to AOF file: " << strerror(errno) << "\n";
+            return;
+        }
+        written += static_cast<size_t>(n);
+    }
+
+    if (to_upper(server_config.appendfsync) == "ALWAYS") {
+        while (fsync(aof_fd) < 0 && errno == EINTR) {}
+    }
+}
+
 string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
     if (role != ServerRole::Master || !is_write_command(cmd)) {
         return execute_command(cmd, role);
@@ -987,6 +1072,7 @@ string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
     lock_guard<mutex> lock(propagation_mutex);
     string response = execute_command(cmd, role);
     if (!response.empty() && response[0] != '-') {
+        append_to_aof(cmd);
         propagate_command(cmd);
     }
     return response;
@@ -1377,36 +1463,8 @@ int main(int argc, char **argv) {
 
     load_rdb_file(server_config.dir, server_config.dbfilename);
 
-    if (to_upper(server_config.appendonly) == "YES") {
-        filesystem::path aof_dir =
-            filesystem::path(server_config.dir) / server_config.appenddirname;
-        error_code ec;
-        filesystem::create_directories(aof_dir, ec);
-        if (ec) {
-            cerr << "Failed to create AOF directory " << aof_dir << ": " << ec.message() << "\n";
-            return 1;
-        }
-        string incr_filename = server_config.appendfilename + ".1.incr.aof";
-        filesystem::path aof_file = aof_dir / incr_filename;
-        ofstream out(aof_file, ios::binary | ios::app);
-        if (!out) {
-            cerr << "Failed to create AOF file " << aof_file << "\n";
-            return 1;
-        }
-        filesystem::path manifest_file = aof_dir / (server_config.appendfilename + ".manifest");
-        if (!filesystem::exists(manifest_file)) {
-            ofstream manifest_out(manifest_file, ios::binary | ios::trunc);
-            if (!manifest_out) {
-                cerr << "Failed to create AOF manifest " << manifest_file << "\n";
-                return 1;
-            }
-            manifest_out << "file " << incr_filename << " seq 1 type i\n";
-            manifest_out.flush();
-            if (!manifest_out) {
-                cerr << "Failed to write AOF manifest " << manifest_file << "\n";
-                return 1;
-            }
-        }
+    if (!init_aof()) {
+        return 1;
     }
   
   int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1509,6 +1567,7 @@ int main(int argc, char **argv) {
       
   }
 
+  if (aof_fd >= 0) close(aof_fd);
   close(server_fd);
   return 0;
 
