@@ -22,6 +22,8 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <bits/stdc++.h>
+#include <ext/pb_ds/assoc_container.hpp>
+#include <ext/pb_ds/tree_policy.hpp>
 #include <cerrno>
 #include <sstream>
 
@@ -214,9 +216,16 @@ string encode_stream_entry(const StreamEntry &e) {
     return out;
 }
 
+using OrderedZSet = __gnu_pbds::tree<
+    pair<double, string>,
+    __gnu_pbds::null_type,
+    less<pair<double, string>>,
+    __gnu_pbds::rb_tree_tag,
+    __gnu_pbds::tree_order_statistics_node_update>;
+
 struct ZSet {
     unordered_map<string, double> scores;
-    set<pair<double, string>> ordered;
+    OrderedZSet ordered;
 
     long long add(const string &member, double score) {
         auto it = scores.find(member);
@@ -1000,9 +1009,36 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                     if (mit == zit->second.scores.end()) {
                         response = "$-1\r\n";
                     } else {
-                        auto oit = zit->second.ordered.find({mit->second, cmd[2]});
-                        response = encode_integer(
-                            static_cast<long long>(distance(zit->second.ordered.begin(), oit)));
+                        response = encode_integer(static_cast<long long>(
+                            zit->second.ordered.order_of_key({mit->second, cmd[2]})));
+                    }
+                }
+            } else if (name == "ZRANGE" && cmd.size() == 4) {
+                long long start = 0;
+                long long stop = 0;
+                if (!parse_int(cmd[2], start) || !parse_int(cmd[3], stop)) {
+                    response = "-ERR value is not an integer or out of range\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto zit = zsets.find(cmd[1]);
+                    if (zit == zsets.end() || zit->second.ordered.empty()) {
+                        response = "*0\r\n";
+                    } else {
+                        const auto &ord = zit->second.ordered;
+                        long long n = static_cast<long long>(ord.size());
+                        if (start < 0) start += n;
+                        if (stop < 0) stop += n;
+                        if (start < 0) start = 0;
+                        if (stop >= n) stop = n - 1;
+                        if (start > stop || start >= n) {
+                            response = "*0\r\n";
+                        } else {
+                            response = "*" + to_string(stop - start + 1) + "\r\n";
+                            auto it = ord.find_by_order(static_cast<size_t>(start));
+                            for (long long i = start; i <= stop; ++i, ++it) {
+                                response += encode_bulk_string(it->second);
+                            }
+                        }
                     }
                 }
             } else {
