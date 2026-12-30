@@ -241,6 +241,14 @@ struct ZSet {
         ordered.insert({score, member});
         return 1;
     }
+
+    long long remove(const string &member) {
+        auto it = scores.find(member);
+        if (it == scores.end()) return 0;
+        ordered.erase({it->second, member});
+        scores.erase(it);
+        return 1;
+    }
 };
 
 unordered_map<string, Entry> store;
@@ -1041,6 +1049,41 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                         }
                     }
                 }
+            } else if (name == "ZCARD" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto zit = zsets.find(cmd[1]);
+                response = encode_integer(zit == zsets.end() ? 0 : static_cast<long long>(zit->second.scores.size()));
+            } else if (name == "ZSCORE" && cmd.size() == 3) {
+                lock_guard<mutex> lock(store_mutex);
+                auto zit = zsets.find(cmd[1]);
+                if (zit == zsets.end()) {
+                    response = "$-1\r\n";
+                } else {
+                    auto mit = zit->second.scores.find(cmd[2]);
+                    if (mit == zit->second.scores.end()) {
+                        response = "$-1\r\n";
+                    } else {
+                        char buf[64];
+                        auto [ptr, ec] = to_chars(buf, buf + sizeof(buf), mit->second);
+                        response = encode_bulk_string(string(buf, ptr));
+                    }
+                }
+            } else if (name == "ZREM" && cmd.size() >= 3) {
+                lock_guard<mutex> lock(store_mutex);
+                auto zit = zsets.find(cmd[1]);
+                long long removed = 0;
+                if (zit != zsets.end()) {
+                    for (size_t i = 2; i < cmd.size(); ++i) {
+                        removed += zit->second.remove(cmd[i]);
+                    }
+                    if (removed > 0) {
+                        ++key_versions[cmd[1]];
+                    }
+                    if (zit->second.scores.empty()) {
+                        zsets.erase(zit);
+                    }
+                }
+                response = encode_integer(removed);
             } else {
                 response = "-ERR unknown command\r\n";
             }
@@ -1084,7 +1127,7 @@ bool is_write_command(const vector<string> &cmd) {
     string name = to_upper(cmd[0]);
     return name == "SET" || name == "INCR" || name == "XADD" ||
            name == "LPUSH" || name == "RPUSH" || name == "LPOP" ||
-           name == "ZADD";
+           name == "ZADD" || name == "ZREM";
 }
 
 string encode_resp_command(const vector<string> &cmd) {
