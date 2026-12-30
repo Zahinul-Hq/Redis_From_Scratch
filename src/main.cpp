@@ -53,6 +53,16 @@ bool parse_nonneg_double(const string &s, double &out) {
     return true;
 }
 
+bool parse_double(const string &s, double &out) {
+    if (s.empty()) return false;
+    double val = 0;
+    auto [ptr, ec] = from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != errc{} || ptr != s.data() + s.size() || isnan(val)) return false;
+    if (val == 0.0) val = 0.0;
+    out = val;
+    return true;
+}
+
 bool parse_stream_id(const string &s, pair<uint64_t, uint64_t> &out) {
     size_t dash = s.find('-');
     if (dash == string::npos || dash == 0 || dash + 1 >= s.size()) return false;
@@ -204,9 +214,30 @@ string encode_stream_entry(const StreamEntry &e) {
     return out;
 }
 
+struct ZSet {
+    unordered_map<string, double> scores;
+    set<pair<double, string>> ordered;
+
+    long long add(const string &member, double score) {
+        auto it = scores.find(member);
+        if (it != scores.end()) {
+            if (it->second != score) {
+                ordered.erase({it->second, member});
+                it->second = score;
+                ordered.insert({score, member});
+            }
+            return 0;
+        }
+        scores.emplace(member, score);
+        ordered.insert({score, member});
+        return 1;
+    }
+};
+
 unordered_map<string, Entry> store;
 unordered_map<string, deque<string>> lists;
 unordered_map<string, vector<StreamEntry>> streams;
+unordered_map<string, ZSet> zsets;
 unordered_map<string, deque<shared_ptr<Waiter>>> waiters;
 unordered_map<string, uint64_t> key_versions;
 mutex store_mutex;
@@ -658,6 +689,8 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                     response = "+list\r\n";
                 } else if (streams.find(cmd[1]) != streams.end()) {
                     response = "+stream\r\n";
+                } else if (auto zit = zsets.find(cmd[1]); zit != zsets.end() && !zit->second.scores.empty()) {
+                    response = "+zset\r\n";
                 } else {
                     response = "+none\r\n";
                 }
@@ -933,6 +966,45 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                         }
                     }
                 }
+            } else if (name == "ZADD" && cmd.size() >= 4 && cmd.size() % 2 == 0) {
+                vector<pair<double, string>> entries;
+                entries.reserve((cmd.size() - 2) / 2);
+                bool valid = true;
+                for (size_t i = 2; i < cmd.size(); i += 2) {
+                    double score = 0;
+                    if (!parse_double(cmd[i], score)) {
+                        valid = false;
+                        break;
+                    }
+                    entries.emplace_back(score, cmd[i + 1]);
+                }
+                if (!valid) {
+                    response = "-ERR value is not a valid float\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto &zs = zsets[cmd[1]];
+                    long long added = 0;
+                    for (const auto &[score, member] : entries) {
+                        added += zs.add(member, score);
+                    }
+                    ++key_versions[cmd[1]];
+                    response = encode_integer(added);
+                }
+            } else if (name == "ZRANK" && cmd.size() == 3) {
+                lock_guard<mutex> lock(store_mutex);
+                auto zit = zsets.find(cmd[1]);
+                if (zit == zsets.end()) {
+                    response = "$-1\r\n";
+                } else {
+                    auto mit = zit->second.scores.find(cmd[2]);
+                    if (mit == zit->second.scores.end()) {
+                        response = "$-1\r\n";
+                    } else {
+                        auto oit = zit->second.ordered.find({mit->second, cmd[2]});
+                        response = encode_integer(
+                            static_cast<long long>(distance(zit->second.ordered.begin(), oit)));
+                    }
+                }
             } else {
                 response = "-ERR unknown command\r\n";
             }
@@ -975,7 +1047,8 @@ bool is_write_command(const vector<string> &cmd) {
 
     string name = to_upper(cmd[0]);
     return name == "SET" || name == "INCR" || name == "XADD" ||
-           name == "LPUSH" || name == "RPUSH" || name == "LPOP";
+           name == "LPUSH" || name == "RPUSH" || name == "LPOP" ||
+           name == "ZADD";
 }
 
 string encode_resp_command(const vector<string> &cmd) {
