@@ -123,6 +123,13 @@ string to_upper(string s) {
     return s;
 }
 
+string to_lower(string s) {
+    for (char &c : s) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
 string encode_bulk_string(const string &s) {
     return "$" + to_string(s.size()) + "\r\n" + s + "\r\n";
 }
@@ -215,6 +222,102 @@ mutex propagation_mutex;
 mutex aof_mutex;
 int aof_fd = -1;
 vector<ReplicaInfo> replicas;
+struct ClientConn {
+    int fd;
+    mutex write_mutex;
+    bool closed = false;
+    explicit ClientConn(int fd) : fd(fd) {}
+};
+
+bool send_all(int fd, const string &data);
+
+bool send_to_client(const shared_ptr<ClientConn> &conn, const string &data) {
+    lock_guard<mutex> lock(conn->write_mutex);
+    if (conn->closed) return false;
+    return send_all(conn->fd, data);
+}
+
+mutex pubsub_mutex;
+unordered_map<string, unordered_set<shared_ptr<ClientConn>>> channel_subscribers;
+const set<string> allowed_in_pubsub = {
+    "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PING", "QUIT", "RESET"
+};
+
+size_t subscribe_channel(const shared_ptr<ClientConn> &conn,
+                         const string &channel,
+                         unordered_set<string> &client_channels) {
+    {
+        lock_guard<mutex> lock(pubsub_mutex);
+        channel_subscribers[channel].insert(conn);
+    }
+    client_channels.insert(channel);
+    return client_channels.size();
+}
+
+size_t unsubscribe_channel(const shared_ptr<ClientConn> &conn,
+                           const string &channel,
+                           unordered_set<string> &client_channels) {
+    if (client_channels.erase(channel) > 0) {
+        lock_guard<mutex> lock(pubsub_mutex);
+        auto it = channel_subscribers.find(channel);
+        if (it != channel_subscribers.end()) {
+            it->second.erase(conn);
+            if (it->second.empty()) {
+                channel_subscribers.erase(it);
+            }
+        }
+    }
+    return client_channels.size();
+}
+
+void unsubscribe_all(const shared_ptr<ClientConn> &conn,
+                     unordered_set<string> &client_channels) {
+    if (client_channels.empty()) return;
+    lock_guard<mutex> lock(pubsub_mutex);
+    for (const auto &channel : client_channels) {
+        auto it = channel_subscribers.find(channel);
+        if (it == channel_subscribers.end()) continue;
+        it->second.erase(conn);
+        if (it->second.empty()) {
+            channel_subscribers.erase(it);
+        }
+    }
+    client_channels.clear();
+}
+
+long long publish_message(const string &channel, const string &message) {
+    vector<shared_ptr<ClientConn>> targets;
+    {
+        lock_guard<mutex> lock(pubsub_mutex);
+        auto it = channel_subscribers.find(channel);
+        if (it == channel_subscribers.end()) return 0;
+        targets.assign(it->second.begin(), it->second.end());
+    }
+    const string payload = "*3\r\n" +
+                           encode_bulk_string("message") +
+                           encode_bulk_string(channel) +
+                           encode_bulk_string(message);
+    long long delivered = 0;
+    for (const auto &conn : targets) {
+        if (send_to_client(conn, payload)) {
+            ++delivered;
+        }
+    }
+    return delivered;
+}
+
+void unregister_replica(int fd);
+
+void close_client(const shared_ptr<ClientConn> &conn,
+                  unordered_set<string> &client_channels) {
+    unsubscribe_all(conn, client_channels);
+    {
+        lock_guard<mutex> lock(conn->write_mutex);
+        conn->closed = true;
+    }
+    unregister_replica(conn->fd);
+    close(conn->fd);
+}
 
 uint64_t current_repl_offset() {
     lock_guard<mutex> lock(replicas_mutex);
@@ -1106,10 +1209,12 @@ string execute_and_propagate(const vector<string> &cmd, ServerRole role) {
 }
 
 void handle_client(int client_fd, ServerRole role) {
+    auto conn = make_shared<ClientConn>(client_fd);
     string inbuf;
     bool in_multi = false;
     vector<vector<string>> tx_queue;
     unordered_map<string, uint64_t> watched;
+    unordered_set<string> subscribed_channels;
 
     while (true) {
         vector<string> cmd;
@@ -1121,7 +1226,7 @@ void handle_client(int client_fd, ServerRole role) {
         }
         if (read_result == RespReadResult::ProtocolError) {
             const string err = "-ERR protocol error\r\n";
-            send_all(client_fd, err);
+            send_to_client(conn, err);
             break;
         }
         if (cmd.empty()) continue;
@@ -1129,7 +1234,19 @@ void handle_client(int client_fd, ServerRole role) {
         string name = to_upper(cmd[0]);
         string response;
 
-        if (name == "MULTI" && cmd.size() == 1) {
+        if (!subscribed_channels.empty() &&
+            allowed_in_pubsub.find(name) == allowed_in_pubsub.end()) {
+            response = "-ERR Can't execute '" + to_lower(cmd[0]) +
+                       "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context\r\n";
+        } else if (!subscribed_channels.empty() && name == "PING") {
+            if (cmd.size() == 1) {
+                response = "*2\r\n" + encode_bulk_string("pong") + encode_bulk_string("");
+            } else if (cmd.size() == 2) {
+                response = "*2\r\n" + encode_bulk_string("pong") + encode_bulk_string(cmd[1]);
+            } else {
+                response = "-ERR wrong number of arguments for 'ping' command\r\n";
+            }
+        } else if (name == "MULTI" && cmd.size() == 1) {
             if (in_multi) {
                 response = "-ERR MULTI calls can not be nested\r\n";
             } else {
@@ -1205,6 +1322,50 @@ void handle_client(int client_fd, ServerRole role) {
             } else {
                 response = handle_wait(num_replicas, timeout_ms);
             }
+        } else if (name == "SUBSCRIBE") {
+            if (cmd.size() < 2) {
+                response = "-ERR wrong number of arguments for 'subscribe' command\r\n";
+            } else {
+                for (size_t i = 1; i < cmd.size(); ++i) {
+                    size_t count = subscribe_channel(conn, cmd[i], subscribed_channels);
+                    response += "*3\r\n" +
+                                encode_bulk_string("subscribe") +
+                                encode_bulk_string(cmd[i]) +
+                                encode_integer(static_cast<long long>(count));
+                }
+            }
+        } else if (name == "UNSUBSCRIBE") {
+            if (cmd.size() == 1) {
+                if (subscribed_channels.empty()) {
+                    response = "*3\r\n" +
+                               encode_bulk_string("unsubscribe") +
+                               "$-1\r\n" +
+                               encode_integer(0);
+                } else {
+                    vector<string> channels(subscribed_channels.begin(), subscribed_channels.end());
+                    for (const auto &ch : channels) {
+                        size_t count = unsubscribe_channel(conn, ch, subscribed_channels);
+                        response += "*3\r\n" +
+                                    encode_bulk_string("unsubscribe") +
+                                    encode_bulk_string(ch) +
+                                    encode_integer(static_cast<long long>(count));
+                    }
+                }
+            } else {
+                for (size_t i = 1; i < cmd.size(); ++i) {
+                    size_t count = unsubscribe_channel(conn, cmd[i], subscribed_channels);
+                    response += "*3\r\n" +
+                                encode_bulk_string("unsubscribe") +
+                                encode_bulk_string(cmd[i]) +
+                                encode_integer(static_cast<long long>(count));
+                }
+            }
+        } else if (name == "PUBLISH") {
+            if (cmd.size() != 3) {
+                response = "-ERR wrong number of arguments for 'publish' command\r\n";
+            } else {
+                response = encode_integer(publish_message(cmd[1], cmd[2]));
+            }
         } else if (in_multi) {
             tx_queue.push_back(move(cmd));
             response = "+QUEUED\r\n";
@@ -1212,9 +1373,8 @@ void handle_client(int client_fd, ServerRole role) {
             response = execute_and_propagate(cmd, role);
         }
 
-        if (!send_all(client_fd, response)) {
-            unregister_replica(client_fd);
-            close(client_fd);
+        if (!send_to_client(conn, response)) {
+            close_client(conn, subscribed_channels);
             return;
         }
         if (role == ServerRole::Master && name == "PSYNC" && cmd.size() == 3) {
@@ -1222,8 +1382,7 @@ void handle_client(int client_fd, ServerRole role) {
         }
     }
 
-    unregister_replica(client_fd);
-    close(client_fd);
+    close_client(conn, subscribed_channels);
 }
 int connect_to_master(const MasterEndpoint &master) {
     addrinfo hints{};
