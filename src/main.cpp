@@ -679,6 +679,87 @@ string execute_command(const vector<string> &cmd, ServerRole role) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = find_live(cmd[1]);
                 response = (it != store.end()) ? encode_bulk_string(it->second.value) : "$-1\r\n";
+            } else if (name == "SETBIT" && cmd.size() == 4) {
+                size_t offset = 0;
+                if (!parse_nonneg_int(cmd[2], 0, cmd[2].size(), offset) || offset > 0xFFFFFFFFULL) {
+                    response = "-ERR bit offset is not an integer or out of range\r\n";
+                } else if (cmd[3] != "0" && cmd[3] != "1") {
+                    response = "-ERR bit is not an integer or out of range\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto it = find_live(cmd[1]);
+                    if (it == store.end()) {
+                        it = store.emplace(cmd[1], Entry{"", nullopt}).first;
+                    }
+                    string &val = it->second.value;
+                    size_t byte_index = offset / 8;
+                    unsigned int bit_pos = 7u - static_cast<unsigned int>(offset % 8);
+                    if (val.size() <= byte_index) {
+                        val.resize(byte_index + 1, '\0');
+                    }
+                    unsigned char byte = static_cast<unsigned char>(val[byte_index]);
+                    int old_bit = (byte >> bit_pos) & 1;
+                    if (cmd[3] == "1") {
+                        byte |= static_cast<unsigned char>(1u << bit_pos);
+                    } else {
+                        byte &= static_cast<unsigned char>(~(1u << bit_pos));
+                    }
+                    val[byte_index] = static_cast<char>(byte);
+                    ++key_versions[cmd[1]];
+                    response = encode_integer(old_bit);
+                }
+            } else if (name == "GETBIT" && cmd.size() == 3) {
+                size_t offset = 0;
+                if (!parse_nonneg_int(cmd[2], 0, cmd[2].size(), offset) || offset > 0xFFFFFFFFULL) {
+                    response = "-ERR bit offset is not an integer or out of range\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto it = find_live(cmd[1]);
+                    size_t byte_index = offset / 8;
+                    if (it == store.end() || byte_index >= it->second.value.size()) {
+                        response = encode_integer(0);
+                    } else {
+                        unsigned int bit_pos = 7u - static_cast<unsigned int>(offset % 8);
+                        unsigned char byte = static_cast<unsigned char>(it->second.value[byte_index]);
+                        response = encode_integer((byte >> bit_pos) & 1);
+                    }
+                }
+            } else if (name == "STRLEN" && cmd.size() == 2) {
+                lock_guard<mutex> lock(store_mutex);
+                auto it = find_live(cmd[1]);
+                response = encode_integer(it != store.end() ? static_cast<long long>(it->second.value.size()) : 0);
+            } else if (name == "BITCOUNT" && (cmd.size() == 2 || cmd.size() == 4)) {
+                long long start = 0;
+                long long end = 0;
+                bool has_range = (cmd.size() == 4);
+                if (has_range && (!parse_int(cmd[2], start) || !parse_int(cmd[3], end))) {
+                    response = "-ERR value is not an integer or out of range\r\n";
+                } else {
+                    lock_guard<mutex> lock(store_mutex);
+                    auto it = find_live(cmd[1]);
+                    if (it == store.end() || it->second.value.empty()) {
+                        response = encode_integer(0);
+                    } else {
+                        const string &val = it->second.value;
+                        long long len = static_cast<long long>(val.size());
+                        if (!has_range) {
+                            start = 0;
+                            end = len - 1;
+                        } else {
+                            if (start < 0) start += len;
+                            if (end < 0) end += len;
+                            if (start < 0) start = 0;
+                            if (end >= len) end = len - 1;
+                        }
+                        long long count = 0;
+                        if (start < len && end >= 0 && start <= end) {
+                            for (long long i = start; i <= end; ++i) {
+                                count += popcount(static_cast<unsigned char>(val[static_cast<size_t>(i)]));
+                            }
+                        }
+                        response = encode_integer(count);
+                    }
+                }
             } else if (name == "INCR" && cmd.size() == 2) {
                 lock_guard<mutex> lock(store_mutex);
                 auto it = find_live(cmd[1]);
@@ -1125,7 +1206,7 @@ bool is_write_command(const vector<string> &cmd) {
     if (cmd.empty()) return false;
 
     string name = to_upper(cmd[0]);
-    return name == "SET" || name == "INCR" || name == "XADD" ||
+    return name == "SET" || name == "SETBIT" || name == "INCR" || name == "XADD" ||
            name == "LPUSH" || name == "RPUSH" || name == "LPOP" ||
            name == "ZADD" || name == "ZREM";
 }
